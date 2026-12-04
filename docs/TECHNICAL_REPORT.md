@@ -621,6 +621,15 @@ exists. The Copilot stays on base Ollama.
 
 ---
 
+### 14.6 December 2026: task adapters, DPO and llama.cpp serving
+
+The single merged SOAP model was replaced by **one base model with one LoRA adapter per task**, served by one
+llama.cpp process on the CPU (4-bit base; adapters applied per request; SOAP JSON grammar-constrained). A
+**Copilot tool-calling adapter** gets 18/18 with thinking off, against 9/18 for the base model (17/18 with
+thinking on a GPU). Clinician edits are now captured as training pairs, and `ml/retrain_llm.py` retrains with
+DPO behind an eval gate, which rejected a DPO candidate in this round. Full method and results:
+[ADAPTERS.md](ADAPTERS.md).
+
 ## 15. Evaluation framework: `evals/run.py`
 
 Every run uses a **fresh temporary database** seeded with the same 12-patient roster.

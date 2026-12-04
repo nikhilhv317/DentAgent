@@ -127,8 +127,10 @@ The **Copilot** page is a chat where the *model* decides which steps to take,
 unlike the other agents whose steps are fixed in code. It loops agent → tools →
 agent (LangGraph, max 6 rounds) over:
 
-- **Read tools** (run freely): `find_patients`, `get_patient_record`,
-  `get_patient_notes`, `get_imaging_findings`, `get_schedule`.
+- **Read tools** (run freely): `lookup_patient` (one call: record, imaging and
+  latest notes), `find_patients`, `get_patient_record`, `get_patient_notes`,
+  `get_imaging_findings`, `search_patient_history`, `get_schedule`. Arguments are
+  schema-bounded, and write tools are only offered when an action is requested.
 - **Write tools** (proposals only): `propose_followup`, `propose_chart_note`,
   `propose_patient_message`. They appear as **Approve** buttons; nothing is
   written or sent until a human approves, and the log records who approved.
@@ -158,9 +160,9 @@ Where the project stands against the market, and a prioritised roadmap: [docs/ST
 
 ## Evaluations
 
-`python evals/run.py` runs 44 offline checker cases (also in CI on every push).
+`python evals/run.py` runs 62 offline checker cases (also in CI on every push).
 `python evals/run.py --suite live` measures the drafting agents' grounding-failure
-and safety-violation rates and the Copilot's tool choice on the local model.
+and safety-violation rates and the Copilot's tool choice (18 cases) on the local model.
 Cases, known gaps and the current baseline: [evals/README.md](evals/README.md).
 
 ## MCP server
@@ -261,22 +263,27 @@ Imports reuse an existing chart only when **both** name and phone match.
 - **`.env`:** loaded at startup. A persistent `JWT_SECRET` is written there if
   missing, so logins survive restarts.
 
-## Fine-tuned model (LoRA)
+## Fine-tuned adapters and serving (LoRA, DPO, llama.cpp)
 
-`ml/lora/` builds a grounded training set from the app's own prompts, trains a LoRA adapter on Qwen3-1.7B, and packages it for Ollama as
-`dentagent-clinical`:
+One Qwen3-1.7B base, one small LoRA adapter per task, served by **one llama.cpp process on the CPU**
+(4-bit base, 1.3 GB; adapters applied per request). Full write-up with every number:
+[docs/ADAPTERS.md](docs/ADAPTERS.md).
 
-```bat
-python ml\lora\make_data.py
-python ml\lora\train.py --epochs 2
-python ml\lora\train.py --merge
-python ml\lora\to_ollama.py
-python evals\run.py --suite drafting --model dentagent-clinical
-```
+| Task | Active adapter | Result (CPU, llama.cpp) |
+|---|---|---|
+| SOAP notes, reports | `soap-v2` | 0% invented content, 0% safety violations, 0% citation failures, 0/8 relevance misses; 4.9 s per draft; JSON grammar-constrained |
+| Copilot tool calling | `copilot-v1` | 18/18 with thinking off (base model: 9/18; base with thinking on a GPU: 17/18); BFCL subset 89% (base 90.5%, no forgetting) |
 
-Results (`evals/README.md`): on the drafting evals the fine-tuned model has 0%
-invented content, 0% safety violations, 0% citation failures and 0/8
-clinical-relevance misses. The base qwen3:1.7b scores 19%, 6%, 75% and 1/8. The
-SOAP and report agents use it automatically when `ml/lora/out/merged` exists
-(it runs through transformers, because Ollama 0.40 on Windows can't import
-safetensors); otherwise they use qwen3:1.7b.
+- **Training:** `ml/data/` builds the sets (the real Copilot tools run on fictional patients, plus Hermes,
+  Glaive, ToolACE, MedMCQA, MTSamples, ACI-Bench); `ml/lora/train_adapter.py --task copilot|soap` trains one
+  adapter; `ml/lora/to_gguf.py` converts and registers it for llama.cpp.
+- **Learning from clinicians:** every AI draft is stored (encrypted) with its prompt; edits made before
+  approval become preference pairs. `ml/retrain_llm.py` builds DPO pairs (edits + checker-labelled samples),
+  trains a DPO adapter, evaluates it against the active one and **promotes only if nothing gets worse**, with
+  `--rollback`. Opt-in weekly run: `LLM_RETRAIN_WEEKLY=1`. Registry and feedback counts: `GET /api/ml/adapters`.
+  In this round the gate *rejected* a DPO adapter that invented a diagnosis.
+- **Serving:** `DENTAGENT_SERVING=auto` (default) uses llama.cpp when the active adapters are installed
+  (`.tools/llama.cpp`, `.tools/models`, `ml/lora/out/` are local, not in git); otherwise the previous routing
+  (transformers merged model, or qwen3:1.7b via Ollama). `DENTAGENT_SERVING=legacy` forces the old routing.
+- **Evals:** `evals/run.py --model llamacpp:<spec> --copilot-model llamacpp:<spec>`, `evals/bfcl.py`,
+  `evals/ambient.py`, `evals/dental_mcq.py`.

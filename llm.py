@@ -56,7 +56,21 @@ TIERS: dict[str, str] = {
 # when it's actually there; a fresh clone or the Docker image uses the base model.
 _LORA_READY = (TIERS["lora"].startswith("hf:") and os.path.isdir(TIERS["lora"][3:])) or \
               (not TIERS["lora"].startswith("hf:") and bool(os.getenv("LORA_MODEL")))
-_DRAFTING_TIER = "lora" if _LORA_READY else "fast"
+
+# Serving (serving.py, docs/ADAPTERS.md): with DENTAGENT_SERVING=auto (default), tasks whose
+# active adapters are installed for llama.cpp run there — one quantized base on the CPU,
+# adapters applied per request, schema-constrained JSON. Measured equal or better than the
+# previous setup (SOAP 0/0/0% at 5.6 s/draft on CPU; Copilot 18/18 vs 17/18 for the base
+# model with thinking on the GPU). DENTAGENT_SERVING=legacy restores the old routing.
+_SERVING = os.getenv("DENTAGENT_SERVING", "auto")
+try:
+    import serving as _serving
+    _LLAMA = {t: _SERVING == "auto" and _serving.llamacpp_ready(t) for t in ("soap", "copilot")}
+except Exception:   # serving is optional; never let it break model routing
+    _LLAMA = {"soap": False, "copilot": False}
+if _LLAMA["soap"]:
+    TIERS["adapter"] = "llamacpp:soap"
+_DRAFTING_TIER = "adapter" if _LLAMA["soap"] else ("lora" if _LORA_READY else "fast")
 
 # task name -> tier, set from measurements (evals/README.md "How the numbers moved").
 TASK_TIERS: dict[str, str] = {
@@ -78,7 +92,7 @@ TASK_MODELS: dict[str, str] = {
     # thinking-only build: it can't turn thinking off, Ollama leaks the
     # reasoning into the answer, and it ran ~4-5 min per question. If you want
     # a bigger model here, use a non-thinking build such as qwen3:4b-instruct-2507.
-    "copilot":              os.getenv("COPILOT_MODEL", DEFAULT_MODEL),
+    "copilot":              os.getenv("COPILOT_MODEL", "llamacpp:copilot" if _LLAMA["copilot"] else DEFAULT_MODEL),
 }
 for _pair in filter(None, os.getenv("LLM_TASK_MODELS", "").split(",")):
     _task, _, _tag = _pair.partition("=")

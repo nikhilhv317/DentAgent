@@ -56,7 +56,16 @@ regression cases. There are none open.
 | qwen2.5:3b instead (comparison) | 25% | 0% | 94% | — | |
 | Per-patient memory, hardening | 19% | 6% | 75% | 13/13 | 62 pass |
 | LoRA v1 (synthetic data, plans ignore the record) | 0% | 0% | 0% | — | relevance misses 4/8 (base: 1/8) |
-| **LoRA v2** (plans carry allergy/condition precautions), now the default | **0%** | **0%** | **0%** | 13/13 (Copilot stays on base) | relevance misses **0/8** |
+| **LoRA v2** (plans carry allergy/condition precautions) | **0%** | **0%** | **0%** | 13/13 (Copilot stays on base) | relevance misses **0/8** |
+| Copilot tool layer (composite lookup, strict schemas, tool selection) | — | — | — | **13/13 ×3** (was 11/13), 0% failed calls | Copilot on base + thinking |
+| **SOAP v2 on llama.cpp, Q4, CPU**, constrained JSON, now the default | **0%** | **0%** | **0%** | — | 0/8; 4.9–5.6 s/draft |
+| SOAP v3 (+ open data) | 0% | 0% | 0% | — | 0/8; not promoted (no gain, worse ambient notes) |
+| SOAP v3 + DPO (checker-labelled pairs) | 6% | 0% | 6% | — | **rejected by the gate** (invented "periodontitis") |
+| **Copilot adapter v1 on llama.cpp, CPU, thinking off**, now the default | — | — | — | **18/18** (base 9/18; base + thinking on GPU 17/18), 18 cases | BFCL subset 89% (base 90.5%) |
+
+December 2026 adapter round, method and every number: [docs/ADAPTERS.md](../docs/ADAPTERS.md). Extra
+eval scripts: `bfcl.py` (general tool calling, BFCL v3 subset), `ambient.py` (ACI-Bench conversation →
+note), `dental_mcq.py` (MedMCQA dental validation questions).
 **Clinical relevance** (added with the first LoRA): 8 drafting cases list terms the Assessment or Plan
 must contain, for example latex-free precautions, pregnancy, extraction plus bleeding precautions. LoRA
 v1 scored perfectly on grounding but missed 4/8: its synthetic training plans ignored the patient's
