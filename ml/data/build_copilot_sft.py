@@ -300,6 +300,27 @@ def dentagent_examples(rng: random.Random, n: int) -> list[dict]:
         return t.answer(f"Done — I've proposed it: \"{res['label']}\". It's waiting for your approval "
                         f"before anything is saved or sent.")
 
+    def s_recover():
+        """A guessed id is rejected by the guard; the model looks the patient up and retries
+        (instead of passing the guard's error on to the user)."""
+        p = rng.choice(unique)
+        note = rng.choice(NOTES)
+        t = Traj(f"Add a note to {p['name']}'s chart: {note}")
+        guess = rng.choice([1, 2, 7, 12, 1234])
+        t.n += 1
+        cid = f"call_{t.n}"
+        t.messages.append({"role": "assistant", "content": "", "tool_calls": [
+            {"type": "function", "id": cid, "function": {"name": "propose_chart_note",
+                                                         "arguments": {"patient_id": guess, "content": note}}}]})
+        from agents.untrusted import fence
+        err = {"error": f"patient_id {guess} hasn't come from a lookup. Call lookup_patient (or get_schedule) "
+                        f"first and use an id it returns."}
+        t.messages.append({"role": "tool", "tool_call_id": cid, "name": "propose_chart_note",
+                           "content": fence(json.dumps(err), "tool_result")})
+        rec = lookup(t, p)["record"]
+        res = t.call((C.propose_chart_note, {"patient_id": rec["id"], "content": note}))[0]
+        return t.answer(f"Done — I've proposed it: \"{res['label']}\". It's waiting for your approval.")
+
     def s_chitchat():
         q, a = rng.choice([
             ("What can you do?", "I can look up patients (allergies, conditions, visits, imaging, notes), search a "
@@ -316,7 +337,7 @@ def dentagent_examples(rng: random.Random, n: int) -> list[dict]:
                  [lambda: s_notes(True)] * 2 + [s_history] * 3 + [s_phone] * 2 + [lambda: s_unknown(False)] * 2 +
                  [lambda: s_unknown(True)] + [s_multi] * 2 + [s_schedule] * 4 +
                  [lambda: s_propose("followup")] * 2 + [lambda: s_propose("note")] * 2 +
-                 [lambda: s_propose("message")] * 2 + [s_chitchat] * 2)
+                 [lambda: s_propose("message")] * 2 + [s_recover] * 2 + [s_chitchat] * 2)
     while len(out) < n:
         ex = rng.choice(scenarios)()
         if ex:

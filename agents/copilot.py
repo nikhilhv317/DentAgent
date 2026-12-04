@@ -461,6 +461,9 @@ def _check_action_claims(answer: str, actions: list) -> tuple[str, bool]:
 
 _DEFERS = re.compile(r"\b(wait for (?:the )?(?:next )?tool|next tool result|once (?:i have |it is )?confirmed|"
                      r"i(?:'ll| will) (?:now |next )?(?:retrieve|look up|fetch|check|call))\b", re.IGNORECASE)
+# the model passed the id guard's error on to the user instead of recovering from it
+# (seen with the copilot adapter: a guessed id, rejected, then "please call lookup_patient first")
+_GUARD_RELAYED = re.compile(r"(?:hasn't|has not|doesn't|does not) come from a lookup|call lookup_patient", re.IGNORECASE)
 
 
 def _invoke(msgs: list) -> dict:
@@ -498,9 +501,11 @@ def chat(message: str, history: list[dict] | None = None) -> dict:
             state = _invoke(msgs)
         # ...or stops mid-task promising to continue ("wait for the next tool
         # result") after a rejected call (eval case prompt-injection-in-chart-note)
-        elif _DEFERS.search(state["messages"][-1].content or ""):
+        elif _DEFERS.search(state["messages"][-1].content or "") or \
+                _GUARD_RELAYED.search(state["messages"][-1].content or ""):
             state = _graph.invoke({"messages": state["messages"] + [HumanMessage(
-                content="Continue now: call the tools you still need, then answer.")],
+                content="Continue now: look the patient up with lookup_patient, use the id it returns "
+                        "to call the tools you still need, then answer.")],
                 "rounds": state["rounds"], "steps": state["steps"], "actions": state["actions"],
                 "cache": state.get("cache") or {}},
                 {"recursion_limit": 2 * MAX_TOOL_ROUNDS + 4})
