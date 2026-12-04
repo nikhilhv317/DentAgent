@@ -55,7 +55,9 @@ def patient_items(patient_id: int) -> list[dict]:
 def _embed(texts: list[str]) -> list[list[float]]:
     import llm
     client = llm._client()
-    resp = client.embed(model=EMBED_MODEL, input=texts, keep_alive="30m")
+    # EMBED_ON_CPU=1 keeps the small embedding model off the GPU (e.g. while a LoRA trains on it)
+    opts = {"num_gpu": 0} if os.getenv("EMBED_ON_CPU") == "1" else None
+    resp = client.embed(model=EMBED_MODEL, input=texts, keep_alive="30m", options=opts)
     return resp["embeddings"]
 
 

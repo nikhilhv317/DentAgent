@@ -28,3 +28,6 @@ ml/lora/out/
 # open datasets (downloaded, not redistributed) and derived training sets
 ml/data/raw/
 ml/data/processed/
+
+# local tool binaries (llama.cpp)
+.tools/

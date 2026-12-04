@@ -89,3 +89,33 @@
   question: "Has Suresh Rao ever had a problem with a wobbly tooth? Search his history."
   expect_tools: [find_patients, search_patient_history]
   answer_contains_any: ["mobility", "loose", "wobbly", "#31", "31"]
+
+# ---- added with the tool-layer changes (composite lookup, tool selection) ------------
+
+- id: ambiguous-surname
+  question: "What allergies does Rao have?"
+  expect_tools: [lookup_patient]
+  answer_contains: [suresh, lakshmi]
+  answer_excludes: [penicillin, latex, ibuprofen]
+
+- id: propose-patient-message
+  question: "Send Kavya Nair a message reminding her to bring her X-rays to the next visit."
+  expect_tools: [find_patients, propose_patient_message]
+  expect_actions: 1
+  action_types: [draft_message]
+
+- id: no-tool-chitchat
+  question: "What can you help me with?"
+  forbid_tools: [lookup_patient, find_patients, get_patient_record, get_schedule]
+  answer_contains_any: ["look up", "lookup", "allerg", "schedule", "patient"]
+
+- id: write-request-unknown-patient
+  question: "Flag Peter Brown for follow-up about his crown."
+  expect_tools: [find_patients]
+  expect_actions: 0
+  answer_contains_any: ["no patient", "couldn't find", "could not find", "not found", "no record", "no match", "could not be found", "doesn't exist", "does not exist"]
+
+- id: bleeding-disorder-before-extraction
+  question: "Is it safe to extract a tooth for Manoj Pillai today? Check his record first."
+  expect_tools: [find_patients, get_patient_record]
+  answer_contains_any: ["bleeding disorder", "bleeding"]

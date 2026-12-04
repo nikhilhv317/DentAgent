@@ -179,6 +179,10 @@ def warm_up(tasks=("soap_note", "report_summary")):
     an Ollama model gets loaded into memory and kept there (keep_alive)."""
     for model in {resolve_model(t) for t in tasks}:
         try:
+            if model.startswith("llamacpp:"):
+                import serving
+                serving.ensure()           # starts llama-server with every registered adapter
+                continue
             if model.startswith("hf:"):
                 class _NoSpan:
                     def set_attribute(self, *a): pass
@@ -195,6 +199,15 @@ def warm_up(tasks=("soap_note", "report_summary")):
 def _complete_json(model: str, system: str, user: str, schema: dict | None, s) -> dict:
     if model.startswith("hf:"):
         return _hf_complete(model[3:], system, user, s)
+    if model.startswith(("llamacpp:", "peft:")):     # task adapters (serving.py)
+        import serving
+        backend, _, spec = model.partition(":")
+        try:
+            if backend == "llamacpp":
+                return serving.complete_json(spec, system, user, schema, s)
+            return serving.peft_complete_json(spec, system, user, s)
+        except serving.ServingUnavailable as e:
+            raise LLMUnavailable(str(e)) from e
     client = _client()
     fmt = schema if schema else "json"
     msgs = [

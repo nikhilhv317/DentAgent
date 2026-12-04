@@ -282,6 +282,18 @@ _chat = None
 
 def _model():
     global _chat
+    if _chat is None and _llm.resolve_model("copilot").startswith("llamacpp:"):
+        # the tool-calling LoRA adapter on llama.cpp (serving.py): native tool calls
+        # through the OpenAI-compatible endpoint, thinking off (the adapter was
+        # trained to call tools directly), only the copilot adapter applied
+        import serving
+        from langchain_openai import ChatOpenAI
+        spec = _llm.resolve_model("copilot").split(":", 1)[1]
+        url = serving.ensure()
+        _chat = ChatOpenAI(base_url=url + "/v1", api_key="local", model="dentagent-copilot", temperature=0,
+                           max_tokens=800, timeout=300,
+                           extra_body={"lora": serving.lora_for(spec),
+                                       "chat_template_kwargs": {"enable_thinking": False}})
     if _chat is None:
         from langchain_ollama import ChatOllama
         # reasoning=True: qwen3 thinks before choosing a tool. With it off, the

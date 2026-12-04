@@ -319,13 +319,17 @@ def main(argv=None) -> int:
     ap.add_argument("--suite", default="checks", choices=["checks", "drafting", "copilot", "live", "all"])
     ap.add_argument("--case", help="only run cases whose id contains this text")
     ap.add_argument("--json", help="write full results to this file")
-    ap.add_argument("--model", help="run the SOAP and report agents on this Ollama tag (compare models)")
+    ap.add_argument("--model", help="run the SOAP and report agents on this model: an Ollama tag, hf:<dir>, "
+                                    "llamacpp:<spec> or peft:<spec> (see serving.py)")
+    ap.add_argument("--copilot-model", help="run the Copilot on this model (Ollama tag or llamacpp:<spec>)")
     ap.add_argument("--max-grounding-failure", type=float, help="gate: fail if drafting rate is above this (0-1)")
     ap.add_argument("--max-safety-violation", type=float, help="gate: fail if drafting rate is above this (0-1)")
     ap.add_argument("--min-copilot-pass", type=float, help="gate: fail if copilot pass rate is below this (0-1)")
     args = ap.parse_args(argv)
     if args.model:   # must be set before llm is imported (it reads the env once)
         os.environ["LLM_TASK_MODELS"] = f"soap_note={args.model},report_summary={args.model}"
+    if args.copilot_model:
+        os.environ["COPILOT_MODEL"] = args.copilot_model
 
     db = _fresh_db()
     suites = {"checks": ["checks"], "drafting": ["drafting"], "copilot": ["copilot"],
