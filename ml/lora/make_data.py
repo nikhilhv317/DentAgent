@@ -237,7 +237,9 @@ def soap_example(rng: random.Random, pid: int) -> dict:
                          {"role": "user", "content": prompt},
                          {"role": "assistant", "content": json.dumps(soap, ensure_ascii=False)}],
             "ok": not issues and not warnings, "issues": [i["claim"] for i in issues] + warnings,
-            "task": "soap", "complaint": complaint, "name": p["name"]}
+            "task": "soap", "complaint": complaint, "name": p["name"],
+            # raw inputs, so a sampled draft can be re-checked (ml/data/build_dpo.py)
+            "case": {"patient": p, "complaint": complaint, "findings": findings, "from_exam": from_exam}}
 
 
 CLINICAL = {"caries": "Restoration placed on #{t}.", "gingivitis": "Scaling and polishing done.",
@@ -270,7 +272,8 @@ def report_example(rng: random.Random, pid: int) -> dict:
                          {"role": "user", "content": report_agent._prompt(p, imaging, clinical)},
                          {"role": "assistant", "content": json.dumps({"summary": summary}, ensure_ascii=False)}],
             "ok": not issues and not warnings, "issues": [i["claim"] for i in issues] + warnings,
-            "task": "report", "complaint": "", "name": p["name"]}
+            "task": "report", "complaint": "", "name": p["name"],
+            "case": {"patient": p, "imaging": imaging, "clinical": clinical, "exam_given": bool(clinical)}}
 
 
 def _eval_overlap(examples: list[dict]) -> list[str]:

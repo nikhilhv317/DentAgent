@@ -11,6 +11,7 @@ note if the model is unavailable, so it always produces something.
 """
 from __future__ import annotations
 
+import json
 from typing import Optional
 from pydantic import BaseModel
 
@@ -96,6 +97,16 @@ def draft(patient_id: int, complaint: str = "", findings: str = "",
         insights.append({"label": "Systemic history", "severity": "watch",
                          "detail": f"{patient['conditions']}. Consider in treatment planning."})
 
+    # keep the draft and its exact prompt: the clinician's approval or edits later
+    # become training signal (db.feedback_pairs -> ml/retrain_llm.py)
+    draft_id = None
+    if source == "llm":
+        try:
+            draft_id = db.save_draft_feedback("soap_note", SYSTEM, prompt, soap_json(soap),
+                                              model=llm.resolve_model("soap_note"), patient_id=int(patient_id))
+        except Exception:
+            pass   # feedback capture must never break drafting
+
     unsupported = ground_soap(patient, complaint, findings, soap, findings_from_exam,
                               require_citations=(source == "llm"))
     if unsupported:
@@ -123,9 +134,16 @@ def draft(patient_id: int, complaint: str = "", findings: str = "",
         "summary": f"SOAP note drafted for {patient['name']}"
                    + (f" — {soap['assessment']}" if soap["assessment"] else ""),
         "insights": insights, "recommendations": recommendations, "actions": actions,
-        "unsupported": unsupported,
+        "unsupported": unsupported, "draft_id": draft_id,
         "sources": grounding.soap_sources(patient, complaint, findings, findings_from_exam),
     }
+
+
+def soap_json(soap: dict) -> str:
+    """A SOAP note in the exact JSON shape the model writes (the training target format)."""
+    return json.dumps({"subjective": soap.get("subjective", ""), "objective": soap.get("objective", ""),
+                       "assessment": soap.get("assessment", ""), "plan": list(soap.get("plan") or [])},
+                      ensure_ascii=False)
 
 
 def ground_soap(patient: dict, complaint: str, findings: str, soap: dict,

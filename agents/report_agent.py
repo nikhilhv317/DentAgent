@@ -113,6 +113,14 @@ def generate(patient_id: int, clinical: str = "", clinical_from_exam: bool = Tru
 
     rid = db.create_report(patient_id, patient["name"], imaging, clinical,
                            ai_summary, status="draft", images=images_json)
+    if source == "llm":   # draft + prompt kept; finalize() records what the clinician signed off
+        try:
+            db.save_draft_feedback("report_summary", SYSTEM, prompt, _json.dumps({"summary": ai_summary},
+                                                                                  ensure_ascii=False),
+                                   model=llm.resolve_model("report_summary"), patient_id=int(patient_id),
+                                   ref_type="report", ref_id=rid)
+        except Exception:
+            pass
     unsupported = ground_report(patient, imaging, clinical, ai_summary,
                                 exam_given=clinical_from_exam and bool(clinical.strip()),
                                 require_citations=(source == "llm"))
@@ -125,12 +133,19 @@ def generate(patient_id: int, clinical: str = "", clinical_from_exam: bool = Tru
             "sources": grounding.report_sources(patient, imaging, clinical)}
 
 
-def finalize(report_id: int) -> dict:
+def finalize(report_id: int, decided_by: str = "") -> dict:
     """Finalize a draft and record the encounter in the visit history. Shared by
-    the Reports screen and the visit pipeline so both do exactly the same thing."""
+    the Reports screen and the visit pipeline so both do exactly the same thing.
+    The signed-off text is recorded against the AI draft (approved or edited)."""
+    import json as _json
     from datetime import date as _date
     db.finalize_report(report_id)
     r = db.get_report(report_id)
+    try:
+        db.resolve_feedback(_json.dumps({"summary": (r["ai_summary"] or "").strip()}, ensure_ascii=False),
+                            decided_by=decided_by, ref_type="report", ref_id=report_id)
+    except Exception:
+        pass
     db.add_visit(r["patient_id"], _date.today().isoformat(),
                  (r["clinical"] or "Visit")[:80], "See report", "",
                  r["ai_summary"] or "")

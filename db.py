@@ -45,7 +45,8 @@ ENCRYPTED = {"patients": ("phone", "allergies", "conditions"),
              "patient_notes": ("content",),
              "reports": ("imaging", "clinical", "ai_summary", "images"),
              "agent_actions": ("payload",),
-             "scan_images": ("data_uri",)}
+             "scan_images": ("data_uri",),
+             "feedback_pairs": ("prompt", "draft", "final")}
 _fernet = None
 
 
@@ -393,6 +394,94 @@ def _pipeline_schema():
         created_at TEXT NOT NULL DEFAULT (datetime('now')),
         updated_at TEXT NOT NULL DEFAULT (datetime('now')))""")
     conn.commit(); conn.close()
+
+
+# ---- clinician feedback on AI drafts (training signal for ml/retrain_llm.py) ----------
+# Every model draft is stored with the exact prompt that produced it; when a clinician
+# approves (as-is or edited) or rejects it, the outcome is recorded. Edited approvals
+# become (rejected=draft, chosen=final) preference pairs for DPO. Prompt, draft and
+# final are patient data, so they are encrypted like the rest of the chart.
+
+def _feedback_schema():
+    conn = connect()
+    conn.execute("""CREATE TABLE IF NOT EXISTS feedback_pairs (
+        id INTEGER PRIMARY KEY, task TEXT NOT NULL,          -- soap_note | report_summary
+        ref_type TEXT, ref_id TEXT,                           -- e.g. report / 12, pipeline / 3
+        patient_id INTEGER, model TEXT,
+        system TEXT, prompt TEXT, draft TEXT NOT NULL,
+        final TEXT, decision TEXT,                            -- approved | edited | rejected | redraft
+        decided_by TEXT, used_in TEXT,                        -- adapter version that trained on it
+        created_at TEXT NOT NULL DEFAULT (datetime('now')), decided_at TEXT)""")
+    conn.commit(); conn.close()
+
+
+def save_draft_feedback(task, system, prompt, draft, model="", patient_id=None, ref_type=None, ref_id=None):
+    _feedback_schema()
+    conn = connect()
+    cur = conn.execute("INSERT INTO feedback_pairs (task,ref_type,ref_id,patient_id,model,system,prompt,draft) "
+                       "VALUES (?,?,?,?,?,?,?,?)",
+                       (task, ref_type, None if ref_id is None else str(ref_id), patient_id, model, system,
+                        enc(prompt), enc(draft)))
+    conn.commit(); fid = cur.lastrowid; conn.close()
+    return fid
+
+
+def link_feedback(feedback_id, ref_type, ref_id):
+    _feedback_schema()
+    conn = connect()
+    conn.execute("UPDATE feedback_pairs SET ref_type=?, ref_id=? WHERE id=?", (ref_type, str(ref_id), feedback_id))
+    conn.commit(); conn.close()
+
+
+def resolve_feedback(final, decision=None, decided_by="", feedback_id=None, ref_type=None, ref_id=None):
+    """Record the clinician's outcome for a draft. decision defaults to 'approved' when
+    the final text equals the draft and 'edited' otherwise. Only an undecided row is updated."""
+    _feedback_schema()
+    conn = connect()
+    if feedback_id is None:
+        row = conn.execute("SELECT id FROM feedback_pairs WHERE ref_type=? AND ref_id=? AND decision IS NULL "
+                           "ORDER BY id DESC LIMIT 1", (ref_type, str(ref_id))).fetchone()
+        feedback_id = row[0] if row else None
+    if feedback_id is None:
+        conn.close(); return None
+    draft = dec(conn.execute("SELECT draft FROM feedback_pairs WHERE id=?", (feedback_id,)).fetchone()[0])
+    if decision is None:
+        decision = "approved" if (final or "").strip() == (draft or "").strip() else "edited"
+    conn.execute("UPDATE feedback_pairs SET final=?, decision=?, decided_by=?, decided_at=datetime('now') "
+                 "WHERE id=? AND decision IS NULL", (enc(final or ""), decision, decided_by, feedback_id))
+    conn.commit(); conn.close()
+    return decision
+
+
+def list_feedback(decision=None, unused_only=False):
+    _feedback_schema()
+    conn = connect()
+    q, args = "SELECT * FROM feedback_pairs WHERE 1=1", []
+    if decision:
+        q += " AND decision=?"; args.append(decision)
+    if unused_only:
+        q += " AND used_in IS NULL"
+    rows = [_dec_row(r, "feedback_pairs") for r in conn.execute(q + " ORDER BY id", args).fetchall()]
+    conn.close()
+    return rows
+
+
+def mark_feedback_used(ids, version):
+    if not ids:
+        return
+    _feedback_schema()
+    conn = connect()
+    conn.executemany("UPDATE feedback_pairs SET used_in=? WHERE id=?", [(version, i) for i in ids])
+    conn.commit(); conn.close()
+
+
+def feedback_stats():
+    _feedback_schema()
+    conn = connect()
+    rows = conn.execute("SELECT task, COALESCE(decision,'pending') d, COUNT(*) n FROM feedback_pairs "
+                        "GROUP BY task, d").fetchall()
+    conn.close()
+    return [dict(r) for r in rows]
 
 
 def create_pipeline_run(thread_id, patient_id, patient_name, trigger):

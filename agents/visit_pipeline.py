@@ -48,6 +48,7 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command, interrupt
 
 import db
+from agents.clinical_assistant import soap_json
 from agents.safety import safety_check  # noqa: F401  (also imported from here by older callers)
 
 CHECKPOINT_PATH = os.path.join(os.path.dirname(db.DB_PATH) or ".", "pipeline_checkpoints.db")
@@ -61,6 +62,7 @@ class VisitState(TypedDict, total=False):
     soap: dict
     soap_source: str
     soap_drafts: int
+    soap_draft_id: int      # db.feedback_pairs row for this draft (clinician outcome recorded on review)
     soap_decision: str      # approve | redraft | reject
     report_id: int
     report_summary: str
@@ -104,6 +106,15 @@ def _grounding_report(state: VisitState, summary: str) -> list[dict]:
                                       _soap_prose(state["soap"]), summary)
 
 
+def _feedback(state: VisitState, final: str, decision, by: str):
+    """Record the clinician's outcome on this SOAP draft (training signal); never fails the review."""
+    if state.get("soap_draft_id"):
+        try:
+            db.resolve_feedback(final, decision, by, feedback_id=state["soap_draft_id"])
+        except Exception:
+            pass
+
+
 def _record(patient_id: int) -> dict:
     p = db.get_patient(patient_id)
     return {"allergies": p["allergies"] or "none recorded",
@@ -124,7 +135,8 @@ def draft_soap(state: VisitState) -> dict:
                                  findings_from_exam=False)
     n = state.get("soap_drafts", 0) + 1
     _log(state, f"Clinical agent drafted SOAP note (draft {n}) — waiting for review")
-    return {"soap": r["soap"], "soap_source": r["source"], "soap_drafts": n}
+    return {"soap": r["soap"], "soap_source": r["source"], "soap_drafts": n,
+            "soap_draft_id": r.get("draft_id")}
 
 
 def review_soap(state: VisitState) -> dict:
@@ -139,6 +151,7 @@ def review_soap(state: VisitState) -> dict:
     if action == "approve":
         soap = d.get("soap") or state["soap"]
         db.save_note(pid, "soap", _soap_text(soap))
+        _feedback(state, soap_json(soap), None, d.get("by", ""))
         left = safety_check(db.get_patient(pid), _soap_text(soap))
         ungrounded = _grounding_soap(state, soap)
         _log(state, f"SOAP note approved by {d.get('by', '?')} and saved to chart"
@@ -147,11 +160,13 @@ def review_soap(state: VisitState) -> dict:
                        if ungrounded else ""))
         return {"soap": soap, "soap_decision": "approve"}
     if action == "redraft":
+        _feedback(state, "", "redraft", d.get("by", ""))
         _log(state, f"SOAP redraft requested ({d.get('reason', 'by ' + d.get('by', '?'))})")
         upd = {"soap_decision": "redraft"}
         if d.get("complaint") is not None:
             upd["complaint"] = d["complaint"]
         return upd
+    _feedback(state, "", "rejected", d.get("by", ""))
     _log(state, f"SOAP note rejected by {d.get('by', '?')} — pipeline stopped")
     return {"soap_decision": "reject", "outcome": "rejected_soap"}
 
@@ -180,7 +195,7 @@ def review_report(state: VisitState) -> dict:
         summary = d.get("summary") or state["report_summary"]
         if d.get("summary"):
             db.update_report(state["report_id"], ai_summary=summary)
-        report_agent.finalize(state["report_id"])
+        report_agent.finalize(state["report_id"], decided_by=d.get("by", ""))
         left = safety_check(db.get_patient(pid), summary)
         ungrounded = _grounding_report(state, summary)
         _log(state, f"Report #{state['report_id']} approved by {d.get('by', '?')} and finalized"
@@ -189,9 +204,11 @@ def review_report(state: VisitState) -> dict:
                        if ungrounded else ""))
         return {"report_decision": "approve", "outcome": "done"}
     if action == "redraft":
+        db.resolve_feedback("", "redraft", d.get("by", ""), ref_type="report", ref_id=state["report_id"])
         _log(state, f"Report redraft requested by {d.get('by', '?')}")
         return {"report_decision": "redraft"}
     db.update_report(state["report_id"], status="discarded")
+    db.resolve_feedback("", "rejected", d.get("by", ""), ref_type="report", ref_id=state["report_id"])
     _log(state, f"Report rejected by {d.get('by', '?')} — pipeline stopped")
     return {"report_decision": "reject", "outcome": "rejected_report"}
 
