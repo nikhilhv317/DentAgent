@@ -561,7 +561,8 @@ def api_report_finalize(report_id: int, user=Depends(require_clinician)):
         raise HTTPException(404, "report not found")
     _own_patient(r0["patient_id"], user)
     from agents import report_agent
-    report_agent.finalize(report_id)   # also records the encounter in visit history
+    # also records the encounter in visit history and the clinician's outcome on the AI draft
+    report_agent.finalize(report_id, decided_by=user.get("sub") or user.get("username") or "")
     return {"ok": True}
 
 
@@ -859,10 +860,23 @@ def _start_scheduler():
         except Exception as e:
             db.add_log("retraining", "model:noshow", f"Weekly retrain error: {e}")
 
+    def weekly_llm_retrain():
+        """Clinician edits -> DPO adapter -> eval gate (ml/retrain_llm.py). Runs in its own
+        process on the GPU so it never blocks requests; promotion is logged there."""
+        import subprocess, sys
+        try:
+            subprocess.Popen([sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                                           "ml", "retrain_llm.py")])
+            db.add_log("retraining", "model:soap", "Weekly LLM retrain started")
+        except Exception as e:
+            db.add_log("retraining", "model:soap", f"Weekly LLM retrain could not start: {e}")
+
     sched = BackgroundScheduler(daemon=True)
     sched.add_job(morning_run, "cron", hour=7, minute=0, id="daily_schedule_job")
     sched.add_job(weekly_retrain, "cron", day_of_week="sun", hour=0, minute=0,
                   id="weekly_retrain_job")
+    if os.getenv("LLM_RETRAIN_WEEKLY") == "1":      # opt-in: needs a GPU and the training stack
+        sched.add_job(weekly_llm_retrain, "cron", day_of_week="sun", hour=1, minute=0, id="weekly_llm_retrain_job")
     sched.start()
     app.state.scheduler = sched
 
@@ -976,6 +990,16 @@ def api_health(user=Depends(require_auth)):
 @app.get("/api/ml/retrain-history")
 def api_retrain_history(user=Depends(require_auth)):
     return db.retrain_history()
+
+
+@app.get("/api/ml/adapters")
+def api_adapters(user=Depends(require_admin)):
+    """LoRA adapter registry (active set per task, history, eval results) and how much
+    clinician feedback has been collected for the next retrain (ml/retrain_llm.py)."""
+    import serving
+    reg = serving.registry()
+    return {"tasks": reg.get("tasks", {}), "adapters": reg.get("adapters", {}),
+            "feedback": db.feedback_stats(), "llamacpp_ready": serving.llamacpp_ready()}
 
 
 @app.get("/api/ml/model-registry")
