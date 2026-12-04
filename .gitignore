@@ -24,3 +24,7 @@ ml/lora/out/
 
 # encryption keys (back up separately; never commit)
 *.key
+
+# open datasets (downloaded, not redistributed) and derived training sets
+ml/data/raw/
+ml/data/processed/
