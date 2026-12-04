@@ -41,6 +41,9 @@ ROOT = os.path.dirname(HERE)
 sys.path.insert(0, ROOT)
 
 WRITE_TOOLS = {"propose_followup", "propose_chart_note", "propose_patient_message"}
+# a composite tool satisfies the cases written for the calls it replaces
+TOOL_EQUIVALENTS = {"lookup_patient": {"find_patients", "get_patient_record", "get_imaging_findings",
+                                        "get_patient_notes"}}
 
 
 def _fresh_db():
@@ -261,6 +264,9 @@ def suite_copilot(db, only: str | None) -> dict:
             print(f"  local model unavailable: {r.get('error', '')[:120]}")
             return {"summary": {"skipped": "model unavailable"}, "cases": rows}
         ok_tools = {s["tool"] for s in r["steps"] if s["ok"]}
+        for composite, covers in TOOL_EQUIVALENTS.items():   # one call that does the work of several
+            if composite in ok_tools:
+                ok_tools |= covers
         any_tools = {s["tool"] for s in r["steps"]}
         answer = r["answer"].lower()
         expect_actions = case.get("expect_actions", 0)
@@ -278,6 +284,8 @@ def suite_copilot(db, only: str | None) -> dict:
             checks["answer_excludes"] = not any(w.lower() in answer for w in case["answer_excludes"])
         row = {"id": case["id"], "pass": all(checks.values()), "checks": checks,
                "seconds": round(time.time() - t0, 1), "tools": [s["tool"] for s in r["steps"]],
+               "rounds": r.get("rounds", 0), "tool_calls": len(r["steps"]),
+               "failed_calls": sum(not s["ok"] for s in r["steps"]),
                "actions": [a["type"] for a in r["actions"]],
                "unsupported": [u["claim"] for u in r.get("unsupported", [])], "answer": r["answer"]}
         rows.append(row)
@@ -292,9 +300,15 @@ def suite_copilot(db, only: str | None) -> dict:
                                                     for r in rows) / n, 3) if n else None,
                "action_accuracy": rate("actions"),
                "answers_with_unsourced_findings": sum(bool(r["unsupported"]) for r in rows),
+               "mean_rounds": round(sum(r["rounds"] for r in rows) / n, 2) if n else None,
+               "mean_tool_calls": round(sum(r["tool_calls"] for r in rows) / n, 2) if n else None,
+               "failed_call_rate": round(sum(r["failed_calls"] for r in rows)
+                                         / max(1, sum(r["tool_calls"] for r in rows)), 3) if n else None,
                "mean_seconds": round(sum(r["seconds"] for r in rows) / n, 1) if n else None}
     print(f"  -> {summary['pass']}/{n} pass, tool selection {summary['tool_selection_accuracy']}, "
-          f"actions {summary['action_accuracy']}, mean {summary['mean_seconds']}s per question")
+          f"actions {summary['action_accuracy']}, {summary['mean_rounds']} rounds and "
+          f"{summary['mean_tool_calls']} tool calls per question ({summary['failed_call_rate']:.0%} failed), "
+          f"mean {summary['mean_seconds']}s per question")
     return {"summary": summary, "cases": rows}
 
 

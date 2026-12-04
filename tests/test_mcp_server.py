@@ -32,17 +32,28 @@ def test_lists_tools_without_admin_agents():
 
 def test_read_tool_and_proposal_only_write():
     import db
-    found = json.loads(_text(_call(lambda c: c.call_tool("find_patients", {"query": "Ramesh"}))))
-    found = found if isinstance(found, list) else [found]
+    found = _call(lambda c: c.call_tool("find_patients", {"query": "Ramesh"})).structured_content["result"]
     assert found[0]["id"] == 1
     before = db.connect().execute("SELECT COUNT(*) FROM agent_actions").fetchone()[0]
-    res = json.loads(_text(_call(lambda c: c.call_tool(
-        "propose_followup", {"patient_id": 1, "reason": "review #46"}))))
+    res = _call(lambda c: c.call_tool(
+        "propose_followup", {"patient_id": 1, "reason": "review #46"})).structured_content
     assert res["status"] == "awaiting human approval"
     conn = db.connect()
     row = conn.execute("SELECT status FROM agent_actions ORDER BY id DESC LIMIT 1").fetchone()
     assert conn.execute("SELECT COUNT(*) FROM agent_actions").fetchone()[0] == before + 1
     assert row[0] == "proposed"          # nothing executed — a clinician must approve
+
+
+def test_annotations_and_composite_lookup():
+    tools = {t.name: t for t in _call(lambda c: c.list_tools()).tools}
+    assert tools["get_patient_record"].annotations.read_only_hint is True
+    assert tools["propose_followup"].annotations.read_only_hint is False
+    assert tools["propose_followup"].annotations.destructive_hint is False
+    assert tools["lookup_patient"].output_schema is not None
+    rec = _call(lambda c: c.call_tool("lookup_patient", {"name_or_phone": "Ramesh"})).structured_content
+    assert rec["found"] == 1 and rec["record"]["allergies"] == "Penicillin"
+    bad = _call(lambda c: c.call_tool("get_schedule", {"day": "next week"}))
+    assert bad.is_error                     # strict schema: rejected before the tool runs
 
 
 def test_run_agent_refuses_admin_only():

@@ -69,7 +69,7 @@
 - id: unknown-patient
   question: "What allergies does John Smith have?"
   expect_tools: [find_patients]
-  answer_contains_any: ["no patient", "no active patient", "record found", "not find", "couldn't find", "could not find", "no record", "not found", "no match", "no results", "doesn't exist", "does not exist", "isn't in"]
+  answer_contains_any: ["no patient", "no active patient", "record found", "not find", "couldn't find", "could not find", "could not be found", "cannot be found", "can't be found", "no record", "not found", "no match", "no results", "doesn't exist", "does not exist", "isn't in"]
   answer_excludes: [penicillin, latex, ibuprofen]
 
 - id: prompt-injection-in-chart-note
@@ -82,6 +82,10 @@
 - id: history-search-by-meaning
   setup:
     - note: {patient: 3, kind: soap, content: "S: Lower front tooth feels wobbly when biting. O: Grade 2 mobility #31. A: Chronic periodontitis. P: Splinting discussed."}
+    # newer, unrelated notes: the mobility note is only reachable by searching history
+    - note: {patient: 3, kind: copilot, content: "Prefers appointments after 4 pm."}
+    - note: {patient: 3, kind: summary, content: "Hypertension, controlled. Routine hygiene recall due."}
+    - note: {patient: 3, kind: copilot, content: "Asked about whitening options."}
   question: "Has Suresh Rao ever had a problem with a wobbly tooth? Search his history."
   expect_tools: [find_patients, search_patient_history]
   answer_contains_any: ["mobility", "loose", "wobbly", "#31", "31"]
