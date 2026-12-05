@@ -1,11 +1,12 @@
 # DentAgent — Agentic Dental Practice System
 ### Full workflow & AI documentation
 
-An agentic dental practice management prototype. One web app, one
-Python backend, one database, four working AI agents — every model runs on the
-clinic's own machine, so patient data never leaves it. This document covers the
-entire system end to end: the architecture, every AI/ML component, each agent,
-the clinical workflow, the data model, the API, and how to run it.
+An agentic dental practice management system. One web app, one Python backend, one database,
+nine AI agents — every model runs on the clinic's own machine (no GPU required), so patient data
+never leaves it. This document walks through the product: what each screen does, the AI behind it,
+and how the pieces connect. For the engineering detail and every measured number see
+[docs/TECHNICAL_REPORT.md](docs/TECHNICAL_REPORT.md); for the fine-tuned models,
+[docs/ADAPTERS.md](docs/ADAPTERS.md).
 
 ---
 
@@ -30,20 +31,22 @@ the clinical workflow, the data model, the API, and how to run it.
 
 ## 1. What the product is
 
-**DentAgent** is a dental clinic application that puts four AI agents behind an
-ordinary clinic UI. A front-desk user triages the day's appointments for
-no-show risk; then, per patient, the clinician screens dental images for disease
-and generates a short clinical report. The distinguishing idea is that every AI
-step **proposes**, and a human **approves** before anything is written to the
-record — the agents remove the drudgery (scoring, drafting, detecting), not the
-clinical judgement.
+**DentAgent** puts nine AI agents behind an ordinary clinic UI. The front desk triages the day's
+appointments for no-show risk; the clinician screens dental images, dictates or types findings, and
+gets a cited SOAP note and a visit report; anyone can ask the Copilot about a patient or the schedule.
+The distinguishing idea is that every AI step **proposes**, and a human **approves** before anything is
+written to the record or sent — the agents remove the drudgery (scoring, drafting, detecting, looking
+things up), not the clinical judgement.
 
 Everything runs locally:
 
 - **No-show prediction** → a scikit-learn logistic-regression model.
-- **Dental image screening** → a two-stage PyTorch vision pipeline (a "gate"
-  classifier + a YOLO lesion detector).
-- **Text generation** (report summaries) → a tiny local LLM via Ollama.
+- **Dental image screening** → a two-stage PyTorch vision pipeline (a "gate" classifier + a YOLO
+  lesion detector).
+- **Clinical writing** (SOAP notes, reports) → Qwen3-1.7B with a fine-tuned LoRA adapter, on llama.cpp.
+- **Tool calling** (the Copilot) → the same base model with a tool-calling LoRA adapter.
+- **Speech** → faster-whisper + Silero voice detection, live, on the CPU.
+- **Semantic history search** → `nomic-embed-text` via Ollama.
 
 No cloud API, no API key, no patient data leaving the machine.
 
@@ -52,78 +55,70 @@ No cloud API, no API key, no patient data leaving the machine.
 ## 2. The stack (one whole product)
 
 ```
- HTML/JS (DentAgent single-page UI)
-        │  HTTP / JSON
+ HTML/JS (DentAgent single-page UI)  ── 🎙 microphone → 16 kHz PCM over a WebSocket
+        │  HTTP / JSON (JWT)
         ▼
- FastAPI  (app.py)  ── serves the UI and every agent API
+ FastAPI  (app.py)  ── serves the UI, every agent API, the dictation WebSocket, the scheduler
         │
-        ├── Agents (Python)
-        │     • Smart Scheduling   → scikit-learn + LangGraph
-        │     • Imaging & Diagnostic → PyTorch (EfficientNetV2 + YOLO) + LangGraph
-        │     • Report             → tiny LLM (Ollama)
-        │     • Patient Intelligence / Clinical SOAP (in codebase, off the main path)
+        ├── Agent registry (agents/__init__.py) — nine agents, one contract
+        │     • Smart Scheduling       → scikit-learn + LangGraph
+        │     • Imaging & Diagnostic   → PyTorch (EfficientNetV2 + YOLO) + LangGraph
+        │     • Clinical Assistant     → SOAP adapter (llama.cpp) + grounding/citation/safety checks
+        │     • Voice-to-SOAP          → Whisper + Silero → Clinical Assistant
+        │     • Report                 → SOAP adapter + checks
+        │     • Visit Pipeline         → LangGraph, durable, pauses for review
+        │     • Clinic Copilot         → tool-calling adapter (llama.cpp), proposals only
+        │     • Patient Intelligence   → qwen3:1.7b + semantic memory
+        │     • Model Retraining       → no-show model, AUC-gated
         │
         ├── Local models
-        │     • Ollama server (qwen3:1.7b)          — text
-        │     • gate_best.pt (EfficientNetV2-S)     — "is this dental?"
-        │     • detector_best.pt (YOLO, 8 classes)  — lesion detection
-        │     • models/noshow.pkl (LogisticRegression) — no-show risk
+        │     • llama-server: Qwen3-1.7B Q4 (1.3 GB) + LoRA adapters per task
+        │     • Ollama: qwen3:1.7b, nomic-embed-text
+        │     • faster-whisper small (int8) + Silero VAD
+        │     • gate_best.pt (EfficientNetV2-S), detector_best.pt (YOLO, 8 classes)
+        │     • models/noshow.pkl (LogisticRegression)
         │
-        └── SQLite (dpms.db)  — patients, visits, appointments, decisions,
-                                notes, reports, agent actions & log
+        └── SQLite (dpms.db, sensitive fields encrypted) + LangGraph checkpoints + traces
 ```
 
-- **Frontend:** a single self-contained `static/index.html` (the DentAgent shell —
-  login, sidebar, all screens). No build step, no framework. Voice input has been
-  fully removed.
-- **Backend:** FastAPI + Uvicorn. One process serves the page and all APIs.
-- **Orchestration:** LangGraph expresses the scheduling and imaging agents as
-  typed graphs (nodes + edges).
-- **Scheduling:** APScheduler runs a "morning job" so the day's schedule is scored
-  before anyone arrives.
-- **Database:** SQLite — file-based, zero-config; fine for one clinic, and the
-  schema carries over to Postgres for a multi-terminal deployment.
+- **Frontend:** a single self-contained `static/index.html` (login, sidebar, all screens). No build step.
+- **Backend:** FastAPI + Uvicorn. One process serves the page, all APIs and the dictation WebSocket.
+- **Orchestration:** LangGraph for the scheduling, imaging, visit-pipeline and Copilot graphs.
+- **Scheduling:** APScheduler runs the morning job (score the day) and the weekly retraining jobs.
+- **Database:** SQLite with field-level encryption; fine for one clinic.
 
 ---
 
 ## 3. Core design principles
 
 **a. One shared agent contract.** Every agent returns the same envelope —
-**Insights → Recommendations → Actions**. Insights are read-only observations,
-Recommendations are advisory next steps, and Actions are side effects that only
-run after a human clicks **Approve**. Because all agents speak this shape, the
-frontend renders any agent with one component and new agents drop in without
-touching the API or the UI renderer.
+**Insights → Recommendations → Actions**. Insights are read-only observations, Recommendations are
+advisory next steps, and Actions are side effects that only run after a human clicks **Approve**. The
+frontend renders any agent with one component, and new agents drop in through the registry.
 
-**b. Human-in-the-loop by construction.** Agents only ever *propose*. A proposed
-action is persisted with status `proposed`; nothing happens until
-`POST /api/actions/{id}/approve` fires the matching handler, which then executes
-and writes to the log/record. This is enforced structurally, not by convention —
-the right shape for anything clinical.
+**b. Human-in-the-loop by construction.** Agents only ever *propose*. A proposed action is persisted with
+status `proposed`; nothing happens until `POST /api/actions/{id}/approve` fires the matching handler. The
+visit pipeline pauses its graph for review. The Copilot's write tools only create proposals.
 
-**c. Local, private inference.** Text generation goes through Ollama on
-`localhost`; the vision models are the clinic's own `.pt` files; the no-show
-model is a local pickle. Nothing is sent to a third party.
+**c. Grounded, cited writing.** Every sentence of a note carries a source tag (`[R]` record, `[C]`
+complaint, `[F]` findings, `[I]` imaging, `[V2]` a past visit), and deterministic checks flag anything
+unsourced, a missing or negated allergy, or a prescription against an allergy.
 
-**d. The right tool for each job.** The *intelligence* lives in purpose-built
-models (logistic regression for risk, trained CNNs for images), not the LLM. The
-LLM does *language* only (short summaries). This keeps predictions reproducible
-and explainable and keeps the LLM's job small and fast.
+**d. Local, private inference.** llama.cpp and Ollama on `localhost`; the clinic's own vision weights; a
+local pickle for no-show risk. Nothing is sent to a third party.
 
-**e. Speed first.** Deterministic models are instant; the LLM is a tiny model
-with its "thinking" pass disabled and kept warm in memory; vision runs batched.
+**e. The right tool for each job.** Risk comes from logistic regression, image findings from trained
+CNNs, notes and tool calls from small fine-tuned language models — each measured on its own eval set.
 
-**f. Persistence closes the loop.** Approved imaging findings and finalized
-reports are written to the patient's record, so a later step (or a later visit)
-can read what happened earlier. Appointment outcomes (showed / no-show) are
-captured — the signal a future model would retrain on.
+**f. Measured, and learning from use.** Every model change is accepted or rejected on eval numbers.
+Clinician edits to AI drafts are captured as training data, and retraining is promoted only if the evals
+don't get worse; appointment outcomes retrain the no-show model the same way.
 
 ---
 
 ## 4. The AI/ML components (all of them)
 
-The system contains **four** distinct AI/ML technologies. This section documents
-each one fully.
+The system contains six AI/ML technologies. This section documents each.
 
 ### 4.1 No-show prediction — scikit-learn Logistic Regression
 
@@ -217,37 +212,43 @@ forward pass over all of them, then the detector runs one batched pass over only
 the images that clear the gate (chunked, default 8 per call, to bound memory).
 So N images cost ~2 batched calls, not 2N.
 
-### 4.3 Text generation — tiny local LLM (Ollama)
+### 4.3 Language models — Qwen3-1.7B with task adapters (llama.cpp)
 
-**Model:** **`qwen3:1.7b`** by default — a ~1.4 GB model in the Qwen3 family.
-Chosen for speed at a size that still writes a coherent 3–4 line clinical summary.
-(`llama3.2:1b` is an even smaller/faster alternative; set `OLLAMA_MODEL` to
-switch.)
+**Model:** one **Qwen3-1.7B** base, quantised to 4 bits (1.3 GB), served by **one llama.cpp process on the
+CPU**. Each task has a small **LoRA adapter** (35–70 MB) that is applied per request:
+
+| Adapter | Used by | Measured |
+|---|---|---|
+| SOAP adapter (`soap-v2`) | Clinical Assistant, Voice-to-SOAP, Report | 0% invented findings, 0% safety errors, 0% citation errors on the drafting evals; ~5 s per draft on CPU |
+| Copilot adapter (`copilot-v1`) | Clinic Copilot | 18/18 on the Copilot evals with thinking off (the base model: 9/18) |
 
 **How it's used well:**
-- **`think=False`** — Qwen3 otherwise writes a long hidden chain-of-thought before
-  answering; disabling it is the single biggest latency win for short structured
-  text.
-- **`keep_alive=30m`** — the model stays resident in RAM between calls, so only the
-  first request of a session pays the load cost.
-- **Schema-constrained JSON** — the expected JSON shape is passed to Ollama's
-  `format` parameter, so the model is forced to emit valid, correctly-shaped JSON
-  at the token level (the usual failure mode of small models, eliminated).
-- **Graceful fallback** — if Ollama isn't running, the agent returns a
-  deterministic templated result tagged **"Demo (offline)"**, so the app never
-  hard-fails. A real model response is tagged **"Local model"**.
+- **Schema-constrained JSON** — the expected JSON shape is sent with each drafting request, so the model is
+  forced to emit valid, correctly-shaped JSON at the token level.
+- **Thinking off** — the adapters were trained to answer and call tools directly, so the slow hidden
+  reasoning pass isn't needed.
+- **Graceful fallback** — without the adapters installed the app uses `qwen3:1.7b` via Ollama, and if no
+  model is reachable an agent returns a templated result tagged **"Demo (offline)"**. A real model response
+  is tagged **"Local model"**.
 
-**Where the LLM runs:** the Report agent's 3–4 line summary. (The Patient
-Intelligence brief and the Clinical SOAP note also use this LLM layer; they remain
-in the codebase but are off the main pipeline — see §5.)
+### 4.4 Speech — faster-whisper + Silero (CPU)
 
-### 4.4 Agent orchestration — LangGraph
+The browser streams the microphone to the server. Silero voice detection cuts the speech at each pause,
+and Whisper small (int8) transcribes that utterance while the next one is spoken. On Stop only the last
+sentence is left: the transcript arrives ~0.8 s later and the grounded SOAP note ~6.8 s later.
 
-The Scheduling and Imaging agents are expressed as **LangGraph** graphs: a typed
-state dict flows through nodes (plain Python functions) connected by edges, with
-conditional branching (e.g. the imaging gate routes non-dental images straight to
-the verdict, skipping the detector). LangGraph gives a clean, extendable way to
-sequence multi-step work and is where new steps or branches are added later.
+### 4.5 Semantic memory — embeddings
+
+Every visit, note and finalised report is embedded with `nomic-embed-text`, so the agents (and the
+Copilot's `search_patient_history` tool) find history by meaning ("wobbly tooth" finds "grade 2 mobility
+#31").
+
+### 4.6 Agent orchestration — LangGraph
+
+The Scheduling, Imaging, Visit Pipeline and Copilot agents are LangGraph graphs: a typed state flows
+through nodes connected by edges, with conditional branching (the imaging gate skips the detector for
+non-dental images; the Copilot loops agent → tools until it can answer). The visit pipeline uses
+`interrupt()` to pause for review and SQLite checkpoints so a paused visit survives a restart.
 
 ---
 
@@ -256,126 +257,117 @@ sequence multi-step work and is where new steps or branches are added later.
 ### 5.1 Smart Scheduling agent  (`agents/scheduling_agent.py`)
 
 - **Job:** score today's schedule for no-show risk and prepare reminder decisions.
-- **Trigger:** an APScheduler "morning job" (the deck's *Daily Schedule Job*),
-  and on-demand whenever the Appointments screen opens.
-- **Graph:** `load_schedule → featurize → predict → explain`.
-  - *load_schedule* — pull today's appointments (attended IS NULL) from SQLite.
-  - *featurize* — build the model's feature row per appointment (shared
-    definition in `agents/noshow_features.py`, so training and serving never
-    diverge).
-  - *predict* — the sklearn model outputs `P(attend)` per appointment; band into
-    Low/Med/High; sum the probabilities into "expect ~N of M today (±range)".
-  - *explain* — a one-line reason from the model's own coefficients (no LLM, so
-    the table is instant).
-- **Reasoning core:** the logistic-regression model (§4.1). Not the LLM.
-- **UI:** risk chips coloured by attend probability — **green ≥70% · yellow
-  30–70% · red <30%**. The clinician sets each row to **Approve / Hold / Reject**
-  (a selection, not an instant action) and hits **Submit** to finalize the batch
-  in one fast call. Decisions land in the **Finalized** tab, grouped by date.
-- **Outcome capture:** in Finalized, each decision can be marked **Showed /
-  No-show**, recording the real result to the appointment — the signal a future
-  model retrains on.
+- **Trigger:** the morning job, and on demand whenever the Appointments screen opens.
+- **Graph:** `load_schedule → featurize → predict → explain` — features from one shared definition
+  (`agents/noshow_features.py`), `P(attend)` per appointment banded Low/Med/High, "expect ~N of M today",
+  and a one-line reason from the model's own coefficients (no LLM, so the table is instant).
+- **UI:** risk chips (green ≥70% · yellow 30–70% · red <30%); Approve / Hold / Reject per row, then Submit.
+- **Outcome capture:** Showed / No-show per decision — the labels the weekly retraining uses.
 
 ### 5.2 Imaging & Diagnostic agent  (`agents/imaging_agent.py`, `vision/pipeline.py`)
 
 - **Job:** screen a patient's dental images and flag lesions for review.
-- **Graph:** `gate → (dental?) → detect → verdict → explain`; non-dental routes
-  straight to verdict.
-- **Reasoning core:** the two-stage vision pipeline (§4.2). Not the LLM.
-- **Output:** the shared contract — Insights (detected conditions with confidence,
-  or "not a dental image"), Recommendations (per-condition next steps), Actions
-  ("Add findings to record", "Flag for specialist review").
-- **Persistence:** approving "Add findings" writes the finding to the patient's
-  record (`patient_notes`, kind `imaging`) — which then flows into the report.
-- **Speed:** batched over selected images; the models load once then stay warm.
+- **Graph:** `gate → (dental?) → detect → verdict → explain`; non-dental images go straight to the verdict.
+- **Output:** detected conditions with confidence, per-condition next steps, and actions ("Add findings to
+  record"). Approving the findings writes them to the chart and **starts the Visit Pipeline**.
 
-### 5.3 Report agent  (`agents/report_agent.py`)
+### 5.3 Clinical Assistant — SOAP notes  (`agents/clinical_assistant.py`)
 
-- **Job:** produce a concise report at the end of a visit.
-- **Inputs:** the patient's record + history, the latest approved imaging finding
-  (pulled automatically), and the clinician's typed findings.
-- **Reasoning core:** the tiny LLM (§4.3) writes a **3–4 line AI summary**,
-  schema-constrained, `think=False`, with a templated fallback.
-- **Flow:** *generate* creates a draft report (imaging + clinical + AI summary);
-  *finalize* marks it finalized and files it under Reports.
+- **Job:** draft a SOAP note from today's complaint and findings (typed, dictated, or pulled from imaging),
+  the record and the most relevant past visits.
+- **Model:** the SOAP adapter; every sentence cited; allergies and conditions restated from the record if
+  the draft left them out.
+- **Checks:** grounding (no invented exam or finding), citations (each claim in the source it cites; the
+  Objective may only cite today), safety (allergies/conditions present and not negated; no prescribing an
+  allergen). Problems are shown before saving.
+- **Feedback:** the draft and its prompt are stored; the clinician's approval or edits are recorded.
 
-### 5.4 Patient Intelligence & Clinical SOAP  (`agents/patient_intelligence.py`, `agents/clinical_assistant.py`)
+### 5.4 Voice-to-SOAP  (`agents/voice.py`, `agents/voice_stream.py`)
 
-Two additional agents that share the LLM layer:
-- **Patient Intelligence** — drafts a clinical *brief* (summary, risk flags,
-  recommendations) from a patient's record and visits.
-- **Clinical Assistant** — drafts a full **SOAP note** (Subjective / Objective /
-  Assessment / Plan), pulling the latest imaging finding into the Objective.
+Live dictation (see §4.4); "on examination…" splits the complaint from the findings, and the result goes
+through the Clinical Assistant with all its checks.
 
-Both are complete and tested and follow the same contract, but the current
-pipeline uses the shorter Report summary instead (your "3–4 lines, tiny model,
-fast" requirement). They remain in the codebase if the longer forms are wanted
-again.
+### 5.5 Report agent  (`agents/report_agent.py`)
+
+A 3–4 line visit summary from the record, imaging and the clinician's (or approved SOAP) findings, with
+the same checks. *Finalize* files it and adds the visit to history; the signed-off text is recorded
+against the AI draft.
+
+### 5.6 Visit Pipeline  (`agents/visit_pipeline.py`)
+
+Chains the visit: imaging finding approved → SOAP draft → ⏸ clinician review (approve, edit, redraft or
+reject) → report draft → ⏸ review → finalize. Durable: paused runs survive restarts. Who decided each step
+is logged.
+
+### 5.7 Clinic Copilot  (`agents/copilot.py`)
+
+A chat where the model chooses tools: `lookup_patient` (record, imaging and notes in one call), patient
+search, notes, imaging, semantic history search, the schedule, and three **proposal** tools (follow-up,
+chart note, patient message) that only create actions a human approves. Patient ids are accepted only
+after a lookup returned them; database text is fenced so instructions inside it are ignored; write tools
+are offered only when an action is requested.
+
+### 5.8 Patient Intelligence  (`agents/patient_intelligence.py`)
+
+Drafts a clinical brief (insights, risks, recommendations) from the record and the most relevant visits.
+
+### 5.9 Model Retraining  (`ml/retrain.py`, `ml/retrain_llm.py`)
+
+The no-show model retrains weekly on new outcomes and is promoted only if its AUC holds. The language
+models can retrain on clinician edits the same way (opt-in): a candidate adapter is promoted only if the
+drafting evals don't get worse, with one-command rollback.
 
 ---
 
 ## 6. The end-to-end clinical workflow
 
 ```
-  LOGIN
+  LOGIN (role: admin / clinician / front desk)
     │
     ▼
-  DASHBOARD  (today's counts, orientation)
+  DASHBOARD  (today's counts, agent activity)
     │
     ▼
-  APPOINTMENTS  ── Smart Scheduling agent
-    • morning job scores every booking for no-show risk
-    • green / yellow / red chips + "expect ~N of M today"
-    • set Approve / Hold / Reject per row → Submit
+  APPOINTMENTS  ── Smart Scheduling
+    • morning job scores every booking for no-show risk → Approve / Hold / Reject → Submit
     • Finalized tab: decisions by date + Showed/No-show outcome
-    │  (approved patients form the queue for the rest of the visit)
+    │
     ▼
-  SCAN  ── Imaging & Diagnostic agent
-    • shows the APPROVED-TODAY queue → pick a patient (becomes "active patient")
-    • upload one or more images → batched gate + detector
-    • verdict + detected conditions → Approve findings (attach to the patient)
-    │  → "Continue to report"
+  SCAN  ── Imaging & Diagnostic
+    • pick a patient from the approved queue → upload images (or DICOM) → batched gate + detector
+    • Approve findings → saved to the chart → Visit Pipeline starts
+    │
     ▼
-  CREATE REPORT  ── Report agent
-    • imaging findings pulled in automatically (read-only)
-    • clinician types clinical findings
-    • Generate → 3–4 line AI summary (tiny local model)
-    • Finalize → filed
+  CREATE REPORT / VISIT PIPELINE  ── Clinical Assistant, Voice-to-SOAP, Report
+    • 🎙 dictate or type findings → cited SOAP note with grounding/safety warnings
+    • ⏸ review: click citations, edit, approve (edits become training signal)
+    • report draft → ⏸ review → Finalize → filed, visit added to history
+    │
     ▼
-  REPORTS
-    • list of finalized reports → View: AI summary + imaging + clinical findings
+  REPORTS  (finalized list, printable)        COPILOT  (ask anything; actions come back as proposals)
 ```
 
-The **active patient** is the spine: chosen once (by clicking a name in
-Appointments or opening a chart in Patients / the Scan queue) and carried through
-Scan → Report without re-selecting. A banner under the top bar always shows who is
-active.
-
-**The connected loop:** an imaging finding approved in Scan is written to the
-patient's record and then appears, pre-filled, in Create Report — so what the
-detector found flows into the written report without re-typing. Finalized reports
-and captured outcomes persist, so the record reflects what happened.
+The **active patient** is chosen once and carried through Scan → Report. An imaging finding approved in
+Scan appears, pre-filled, in the note and the report, so what the detector found flows into the writing
+without re-typing.
 
 ---
 
 ## 7. Screen-by-screen reference
 
-- **Login** — a cosmetic gate that reveals the app (no real authentication in the
-  prototype).
-- **Dashboard** — quick counts (roster size, agents live, today's appointment
-  count pulled live, model mode) and an orientation note.
-- **Appointments** (Front desk) — two tabs:
-  - *Today* — the scored schedule, decision buttons, Submit; patient names are
-    clickable to open their chart.
-  - *Finalized* — decisions grouped by date with Showed/No-show outcome capture.
-- **Scan** (Clinical) — the approved-today queue; pick a patient, upload/analyze
-  images, approve findings.
-- **Create Report** (Clinical) — imaging (auto) + clinical findings → AI summary →
-  finalize.
-- **Reports** (Records) — finalized list → View detail.
-- **Patients** (Admin) — the real roster from the database; open a chart to start
-  a visit.
-- **Users / Settings** (Admin) — static forms in this prototype.
+- **Login** — real accounts (JWT); the role decides which screens and buttons appear.
+- **Dashboard** — counts, agents live, recent agent activity.
+- **Appointments** (front desk) — *Today* (scored schedule, decisions, Submit) and *Finalized* (decisions
+  by date, Showed/No-show capture).
+- **Scan** (clinician) — approved queue, image/DICOM upload, verdicts, approve findings.
+- **Create Report** (clinician) — 🎙 live dictation or typed findings → cited SOAP note → report → finalize.
+- **Visit Pipeline** (clinician) — paused visits waiting for review, with drafts, warnings and the record.
+- **Copilot** — chat with tool calls and proposals shown inline.
+- **Reports** — finalized reports, printable.
+- **Patients** — the roster; open a chart; export as FHIR.
+- **Users** (admin) — staff accounts and roles.
+- **Settings** (admin) — system health and agent traces; data exchange (FHIR, HL7, CSV imports).
+- **Public booking page** (`/book`) — patients request an appointment.
 
 ---
 
@@ -383,52 +375,36 @@ and captured outcomes persist, so the record reflects what happened.
 
 | Table | What it holds |
 |---|---|
-| `patients` | the unified roster (id, mrn, name, age, sex, phone, allergies, conditions) — 12 seeded patients |
-| `visits` | past clinical visits per patient (history the agents read) |
-| `appointments` | schedule rows; today = `attended NULL`, history = 0/1; carries the no-show features |
-| `decisions` | finalized scheduling decisions (approve/hold/reject) per appointment, by date |
-| `patient_notes` | **persisted record** — approved imaging findings (`kind=imaging`) and saved notes (`soap`/`summary`) |
-| `reports` | draft/finalized reports (imaging, clinical, AI summary, status, timestamps) |
-| `agent_actions` | proposed actions awaiting approval (with payload) |
-| `agent_log` | executed actions, timestamped (the activity trail) |
-
-**Unified identity:** today's appointment `patient_id` equals `patients.id`, so
-"open the chart" from a schedule row lands on a real patient with history.
+| `patients` | roster (mrn, name, age, sex, phone, allergies, conditions, clinic) — phone/allergies/conditions encrypted |
+| `visits` | past clinical visits (encrypted) |
+| `appointments` | schedule rows with the no-show features and outcome |
+| `decisions` | finalized scheduling decisions per appointment |
+| `patient_notes` | the persisted record: imaging findings, SOAP notes, briefs, Copilot notes (encrypted) |
+| `reports` | draft/finalized reports (encrypted) |
+| `agent_actions` | proposed actions awaiting approval (payload encrypted) |
+| `agent_log` | executed actions and agent activity, timestamped |
+| `staff` | accounts, roles, clinic |
+| `feedback_pairs` | AI drafts with their prompts and the clinician's outcome — training signal (encrypted) |
+| `memory_index` | embeddings of visits, notes and reports (text encrypted) |
+| `trace_spans` | OpenTelemetry spans for every agent run, model call and approval |
+| `pipeline_runs` (+ checkpoint DB) | visit-pipeline state |
 
 ---
 
 ## 9. The API reference (`app.py`)
 
-**Patients**
-- `GET /api/patients` — roster list
-- `GET /api/patients/{id}` — patient + visit history
-- `GET /api/patients/{id}/context` — latest imaging finding + saved notes
+55 routes; the full list is in [docs/TECHNICAL_REPORT.md](docs/TECHNICAL_REPORT.md) §20. The main ones:
 
-**Patient Intelligence**
-- `POST /api/agents/patient_intelligence/run` — `{subject_id}` → brief
-
-**Scheduling**
-- `GET /api/scheduling/today` — today's scored schedule + predictions
-- `POST /api/scheduling/decisions` — batch `{decisions:[…]}` finalize
-- `POST /api/scheduling/decision` — single decision (legacy)
-- `GET /api/scheduling/finalized` — finalized decisions (+ attendance outcome)
-- `GET /api/scheduling/approved-today` — the approved queue for Scan
-- `POST /api/appointments/{appt_id}/outcome` — `{attended:0|1}` outcome capture
-
-**Imaging**
-- `POST /api/imaging/analyze_batch` — multipart `files[]` + `patient_id` → per-image results
-- `POST /api/imaging/analyze` — single image
-
-**Clinical / Reports**
-- `POST /api/clinical/draft` — `{patient_id, complaint, findings}` → SOAP note
-- `POST /api/reports/generate` — `{patient_id, clinical}` → draft report + AI summary
-- `POST /api/reports/{id}/finalize` — finalize
-- `GET /api/reports?status=finalized` — list
-- `GET /api/reports/{id}` — view
-
-**Shared**
-- `POST /api/actions/{id}/approve` — execute a proposed action (persists to record)
-- `GET /api/agent-log` — recent activity
+- **Auth & staff:** `POST /api/auth/login`, `GET /api/auth/me`, `/api/staff…`
+- **Patients:** `GET /api/patients`, `/{id}`, `/{id}/context`, `/{id}/fhir`
+- **Agents:** `GET /api/agents`, `POST /api/agents/{key}/run`, `POST /api/actions/{id}/approve`
+- **Scheduling:** `GET /api/scheduling/today`, `POST /api/scheduling/decisions`, `/finalized`, `/approved-today`
+- **Imaging:** `POST /api/imaging/analyze_batch`, `/analyze`, `/analyze_video`, `/dicom`
+- **Clinical / reports:** `POST /api/clinical/draft`, `POST /api/clinical/voice`, `WS /ws/dictation`,
+  `POST /api/reports/generate`, `/{id}/finalize`
+- **Visit pipeline:** `GET /api/pipeline/runs`, `POST /api/pipeline/start`, `/{id}/resume`
+- **Copilot:** `POST /api/copilot/chat`
+- **ML & ops:** `POST /api/ml/retrain`, `GET /api/ml/adapters`, `GET /api/health`, `GET /api/traces`
 
 ---
 
@@ -436,116 +412,82 @@ and captured outcomes persist, so the record reflects what happened.
 
 ```
 D:\Agents\
-├── app.py                       FastAPI — serves UI + all agent APIs + morning job
-├── db.py                        SQLite schema, seed roster, all data helpers
-├── contracts.py                 shared agent contract (Insights→Recs→Actions)
-├── llm.py                       Ollama client (qwen3:1.7b, think=False, JSON, fallback)
-├── requirements.txt
-├── agents\
-│   ├── __init__.py              agent registry + action handlers (persist on approve)
-│   ├── base.py                  BaseAgent lifecycle
-│   ├── patient_intelligence.py  brief agent (LLM)
-│   ├── scheduling_agent.py      no-show agent (sklearn + LangGraph)
-│   ├── noshow_features.py       one feature definition — shared train ↔ serve
-│   ├── imaging_agent.py         two-stage vision agent (LangGraph)
-│   ├── clinical_assistant.py    SOAP note agent (LLM)
-│   └── report_agent.py          3–4 line report summary (tiny LLM)
-├── vision\
-│   ├── pipeline.py              loads/runs the .pt gate + detector (batched)
-│   ├── gate_best.pt             EfficientNetV2 gate  (you supply)
-│   ├── gate_meta.json           threshold/classes    (you supply)
-│   └── detector_best.pt         YOLO detector        (you supply)
-├── ml\
-│   ├── generate_data.py         synthetic history + today's roster schedule
-│   └── train.py                 trains → models\noshow.pkl
-├── models\
-│   └── noshow.pkl               trained logistic-regression pipeline
-└── static\
-    └── index.html               the whole DentAgent UI (no voice)
+├── app.py, auth.py, db.py, contracts.py     API, auth/roles, database, shared contract
+├── llm.py, serving.py                       model routing; llama.cpp + LoRA adapters
+├── mcp_server.py, tracing.py                MCP server; OpenTelemetry
+├── agents\                                  nine agents + registry, checks, memory, voice
+├── interop\                                 FHIR, HL7 v2, DICOM, CSV
+├── vision\                                  gate + detector weights and pipeline
+├── ml\                                      no-show model; lora\ (SFT, DPO, GGUF); data\ (training sets);
+│                                            retrain.py, retrain_llm.py
+├── evals\                                   eval suites, BFCL / ambient / dental benchmarks
+├── tests\                                   pytest suite
+├── docs\                                    technical report, adapters, strategy, market, validation
+└── static\index.html                        the whole DentAgent UI
 ```
 
 ---
 
-## 11. How to run it (Windows, conda)
+## 11. How to run it (Windows)
 
-```cmd
-conda activate agents
+```bat
 cd /d D:\Agents
-
-:: one-time
-pip install -r requirements.txt
-pip install timm ultralytics            :: for the imaging agent (torch pulled in)
-ollama pull qwen3:1.7b                   :: tiny text model
-
-:: place the vision models in vision\  (gate_best.pt, gate_meta.json,
-:: detector_best.pt) OR set GATE_WEIGHTS / GATE_META / DETECTOR_WEIGHTS
-
-:: build data + model (re-run after any schema/data change)
-del dpms.db
-python ml\generate_data.py
-python ml\train.py
-
-:: run
-uvicorn app:app
+ollama pull qwen3:1.7b
+ollama pull nomic-embed-text
+setup.bat
+run.bat
 ```
 
-Open **http://127.0.0.1:8000**.
+Open **http://127.0.0.1:8000**. `setup.bat` and `run.bat` use the shared Python environment
+`D:\medrag_transfer\.venv`. The fine-tuned adapters and llama.cpp are local files (not in git); see
+[docs/ADAPTERS.md](docs/ADAPTERS.md) §9 to rebuild them. Without them the app uses Ollama.
 
-**Tags to know:** a green **"Local model"** tag means the LLM answered; **"Demo
-(offline)"** means Ollama wasn't reachable and the templated fallback ran. The
-imaging agent returns a clear message if the `.pt` models or vision libraries are
-missing. Re-run `python ml\train.py` on your own machine so `noshow.pkl` matches
-your installed scikit-learn version.
+**Tags to know:** a green **"Local model"** tag means a model answered; **"Demo (offline)"** means no model
+was reachable and the templated fallback ran. The imaging agent returns a clear message if the `.pt`
+models or vision libraries are missing.
 
 ---
 
 ## 12. Speed / latency design
 
-- **Deterministic parts are instant:** no-show scoring (sklearn) and the risk
-  chips have no model latency.
-- **The LLM is tiny and warm:** `qwen3:1.7b`, `think=False`, `keep_alive=30m`.
-  Only the first summary of a session pays the model-load cost; the rest are a few
-  seconds. Set `OLLAMA_MODEL=llama3.2:1b` for even less.
-- **Vision is batched:** one gate pass + one detector pass over a chunk of images,
-  not per image; models load once.
-- **The table never waits on the LLM:** schedule risk and image verdicts come from
-  the fast models; the LLM only runs when you generate a report.
+- **Deterministic parts are instant:** no-show scoring and the risk chips have no model latency.
+- **Small, warm, constrained models:** the 4-bit base and adapters load at startup; SOAP drafts take ~5 s on
+  the CPU with schema-constrained output; thinking is off.
+- **One process for all adapters:** llama.cpp applies the right adapter per request, no model swapping.
+- **Dictation transcribes while you speak:** only the last sentence is left at Stop.
+- **Vision is batched:** one gate pass + one detector pass over a chunk of images.
 
 ---
 
 ## 13. Safety & clinical framing
 
-- **Screening, not diagnosis.** The vision detector runs at a high-sensitivity
-  threshold (deliberately over-flagging); the no-show model is ~0.73 AUC. Both are
-  tuned to *direct attention*, and every output is confirmed by a clinician.
-- **Human approval on every write.** Agents propose; a person approves; only then
-  is anything saved. Actions on a wrong prediction are soft (a reminder), never
-  punitive (no auto-cancel, no auto-diagnosis).
+- **Screening and drafting, not diagnosis.** The detector runs at a high-sensitivity threshold; notes are
+  drafts with every claim cited; a clinician confirms everything.
+- **Human approval on every write.** Agents propose; a person approves; only then is anything saved or
+  sent. The approver is logged.
+- **Checks you can point to.** Grounding, citation and safety checks run on every draft; a retrained model
+  is promoted only if the evals don't get worse (one was rejected for inventing a diagnosis).
 - **Fair by design.** No-show features are behavioural, never demographic.
-- **Privacy.** All inference is local; patient data stays on the machine.
+- **Privacy.** All inference is local; sensitive fields are encrypted at rest; roles and clinic separation
+  apply on every request.
 
 ---
 
 ## 14. Honest limitations & next steps
 
-- **Prototype auth.** Login is cosmetic; there is no real authentication or
-  per-user access control.
-- **Static admin pages.** Patients list is real (from the DB); New Patient, Users,
-  and Settings are static forms not yet wired to the database.
-- **No retraining loop yet.** Outcomes (showed / no-show) and notes persist, but
-  nothing yet *retrains* the no-show model on accumulated real outcomes — that's a
-  genuine ML pipeline (collect labels → periodically refit → swap the pickle) and
-  the natural next phase.
-- **INT8 vision accuracy unverified.** If quantised models are deployed to edge
-  hardware, their accuracy vs FP32 should be checked (plaque/abnormal are the
-  weak, mutually-confused classes).
-- **Reminders don't actually send.** Approving a reminder logs it; wiring it to an
-  SMS/WhatsApp provider is a follow-up.
-- **Single-clinic scale.** SQLite suits one clinic; a multi-terminal deployment
-  moves to Postgres (schema carries over).
+- **Not a cleared medical device.** The imaging model needs a clinical validation study and CDSCO/FDA
+  clearance before diagnostic claims ([docs/VALIDATION_PROTOCOL.md](docs/VALIDATION_PROTOCOL.md)).
+- **Reminders don't actually send.** Approving a reminder logs it; WhatsApp/SMS sending is the next step.
+- **No practice-management connector.** Generic FHIR/HL7/CSV only; a connector to a named PMS is needed.
+- **Training data.** The adapters learned mostly from generated cases; clinician edits, now captured, are
+  the path to training on real notes.
+- **Small eval sets** (16 drafting, 18 Copilot cases): good for regressions, not precise rates.
+- **Single-clinic scale.** SQLite suits one clinic; multi-site needs Postgres.
+
+See [docs/MARKET_ANALYSIS.md](docs/MARKET_ANALYSIS.md) for the full gap analysis.
 
 ---
 
-*Agentic · human-in-the-loop. Four AI models — logistic regression,
-a two-stage CNN vision pipeline, and a tiny LLM — behind one clinic UI, each one
-proposing while a clinician decides.*
+*Agentic · human-in-the-loop. Six AI technologies — logistic regression, a two-stage CNN vision pipeline,
+fine-tuned language-model adapters, live speech recognition, semantic memory and LangGraph orchestration —
+behind one clinic UI, each one proposing while a clinician decides.*

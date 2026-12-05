@@ -2,29 +2,44 @@
 
 **AI agents that draft grounded, cited clinical notes, screen dental images and run the clinic's workflow, with a clinician approving every action.**
 
-Everything runs on the clinic's own machine (Ollama / transformers), so patient
+Everything runs on the clinic's own machine (llama.cpp and Ollama, no GPU required), so patient
 data never leaves it. Nine agents share one registry and one output contract:
 
-- **Clinical Assistant & Voice-to-SOAP:** SOAP notes from typed or live-dictated findings (Whisper + Silero, CPU), every sentence cited to its source, with a fine-tuned LoRA model.
+- **Clinical Assistant & Voice-to-SOAP:** SOAP notes from typed or live-dictated findings (Whisper + Silero, CPU), every sentence cited to its source, written by a fine-tuned LoRA adapter.
 - **Imaging:** a dental-image gate, then YOLO lesion detection.
 - **Visit Pipeline:** imaging → SOAP → report, pausing for clinician review at each step (LangGraph, durable).
-- **Clinic Copilot:** a tool-calling chat over the records, where writes come back as proposals for approval.
+- **Clinic Copilot:** a tool-calling chat over the records with its own tool-calling LoRA adapter; writes come back as proposals for approval.
 - **Patient Intelligence, Report, Smart Scheduling (no-show risk), Model Retraining.**
 
-Grounding, citation and safety checks run on every draft, and an evaluation suite measures them (see [docs/TECHNICAL_REPORT.md](docs/TECHNICAL_REPORT.md)).
+Grounding, citation and safety checks run on every draft, and an evaluation suite measures them.
+Clinician edits are captured to retrain the models, behind an eval gate.
+
+## Documentation
+
+| Document | What it covers |
+|---|---|
+| [docs/TECHNICAL_REPORT.md](docs/TECHNICAL_REPORT.md) | End-to-end technical report: architecture, every agent, code, pipelines, results |
+| [docs/ADAPTERS.md](docs/ADAPTERS.md) | Tool calling, per-task LoRA adapters, DPO from clinician feedback, llama.cpp serving: method and results |
+| [evals/README.md](evals/README.md) | Evaluation suites, how each number is measured, history of results |
+| [docs/STRATEGY.md](docs/STRATEGY.md) | Assessment and roadmap, with status per item |
+| [docs/MARKET_ANALYSIS.md](docs/MARKET_ANALYSIS.md) | Market, competitors, regulation and gap analysis |
+| [docs/VALIDATION_PROTOCOL.md](docs/VALIDATION_PROTOCOL.md) | Clinical validation study design for the imaging model |
+| [WORKFLOW.md](WORKFLOW.md) | Product walkthrough: screens, workflows and the AI behind them |
 
 ## Stack
 
 ```
-HTML/JS (DentAgent UI) → HTTP/JSON → FastAPI → Agents → Ollama (local)
-                                       │         │
-                                       │         └─ scikit-learn (no-show model)
-                                     SQLite         LangGraph (scheduling flow)
+HTML/JS (DentAgent UI) ─HTTP/JSON, WebSocket─▶ FastAPI ─▶ agent registry ─▶ agents
+                                                  │            │
+   SQLite (Fernet-encrypted fields)  ◀────────────┘            ├─ llama.cpp: Qwen3-1.7B (4-bit) + LoRA adapter per task
+   LangGraph checkpoints, traces                               ├─ Ollama: qwen3:1.7b, nomic-embed-text
+                                                               ├─ faster-whisper + Silero (voice), EfficientNetV2 + YOLO (imaging)
+                                                               └─ scikit-learn (no-show model)
 ```
 
 Division of labour in the scheduling agent — the important idea:
 - **scikit-learn LogisticRegression** produces the risk NUMBER (reproducible, explainable).
-- **qwen3:4b via Ollama** produces only the WORDS (reason line, reminder, summary).
+- **qwen3:1.7b via Ollama** produces only the WORDS (the reminder text).
 - **LangGraph** sequences it and PAUSES at approval via `interrupt()`, checkpointed
   to SQLite so a paused run survives a restart and resumes on approve.
 
@@ -33,11 +48,14 @@ Division of labour in the scheduling agent — the important idea:
 Install Ollama (https://ollama.com), then:
 
 ```bat
-ollama pull qwen3:4b
+ollama pull qwen3:1.7b
+ollama pull nomic-embed-text
 setup.bat
 ```
 
-`setup.bat` installs packages, prepares the appointment history, and trains the model.
+`setup.bat` installs packages, prepares the appointment history, and trains the no-show model.
+For the fine-tuned adapters on llama.cpp, see [docs/ADAPTERS.md](docs/ADAPTERS.md) §9; without them
+the app falls back to Ollama.
 
 ## Run
 
@@ -57,20 +75,19 @@ wasn't reachable and a deterministic fallback ran (the app never hard-fails).
 
 | Path | Role |
 |------|------|
-| `app.py` | FastAPI — serves UI + both agents' APIs + morning job |
-| `db.py` | SQLite schema, seed, appointment/log helpers |
-| `contracts.py` | Shared agent contract (Insights→Recs→Actions) |
-| `llm.py` | Ollama client for Patient Intelligence (+ demo fallback) |
-| `agents/base.py` | BaseAgent lifecycle |
-| `agents/patient_intelligence.py` | Patient Intelligence agent |
-| `agents/scheduling_agent.py` | Smart Scheduling agent (LangGraph graph + runner) |
-| `agents/noshow_features.py` | One feature definition — shared train ↔ serve |
-| `agents/copilot.py` | Clinic Copilot — tool-calling agent (model picks tools; writes are proposals only) |
-| `agents/__init__.py` | Registry + action handlers (Patient Intelligence) |
-| `ml/generate_data.py` | Appointment history + today's schedule |
-| `ml/train.py` | Trains the model → `models/noshow.pkl` |
-| `models/noshow.pkl` | Trained logistic-regression pipeline (regenerate locally) |
-| `static/index.html` | DentAgent UI (AI Summary + Appointments) |
+| `app.py` | FastAPI: UI, all APIs (55 routes), dictation WebSocket, startup tasks, scheduler |
+| `auth.py`, `db.py` | JWT and roles; SQLite schema, seed roster, field encryption, feedback table |
+| `contracts.py` | Shared agent contract (Insights → Recommendations → Actions) |
+| `llm.py`, `serving.py` | Task → model routing; llama.cpp server with per-request LoRA adapters and the adapter registry |
+| `agents/` | The agents (clinical assistant, report, patient intelligence, visit pipeline, copilot, scheduling, imaging, voice), registry, grounding/safety checks, memory |
+| `interop/` | FHIR, HL7 v2, DICOM, CSV |
+| `mcp_server.py`, `tracing.py` | MCP server; OpenTelemetry traces |
+| `ml/train.py`, `ml/retrain.py` | No-show model training and gated retraining |
+| `ml/lora/`, `ml/data/`, `ml/retrain_llm.py` | LoRA/DPO training, training-set builders, gated LLM retraining |
+| `vision/` | Imaging gate and detector weights + pipeline |
+| `evals/` | Evaluation suites and benchmarks |
+| `tests/` | pytest suite (49 tests) |
+| `static/index.html` | DentAgent UI |
 | `setup.bat` / `run.bat` | Windows one-time setup / daily launch |
 
 ## Model notes
@@ -142,21 +159,21 @@ the visit pipeline) flags clinical findings in the answer that appear in no
 tool result or chat message — e.g. it caught "active infection" claimed from a
 year-old abscess record. Negations ("no caries on record") are allowed. Each reply shows its tool calls and the model's reasoning.
 
-Model: `qwen3:1.7b` with thinking on (set `COPILOT_MODEL` to change). With
-thinking off it describes tool calls instead of making them. The local
-`qwen3:4b` tag is the thinking-only 2507 build and leaks its reasoning into
-answers — use a non-thinking build such as `qwen3:4b-instruct-2507` if you want
-a bigger model. On CPU expect roughly 40–100 s per question.
+Model: the **Copilot LoRA adapter on llama.cpp**, thinking off, no GPU needed: 18/18 on the Copilot
+suite, where the same base model without the adapter gets 9/18 (it guesses patient ids). Without the
+adapter installed it uses `qwen3:1.7b` via Ollama with thinking on (17/18 on a GPU). Set
+`COPILOT_MODEL` to override.
 
-## Adding the next agent (e.g. Imaging)
+## Adding an agent
 
-Same shape: a module in `agents/` returning the shared contract, plus its screen.
-Imaging needs a vision-capable local model (e.g. a Qwen-VL or llama3.2-vision tag)
-since it reads an image rather than a record.
+Same shape as the others: a module in `agents/` returning the shared contract, an `AgentSpec` in the
+registry (`agents/__init__.py`), and its screen. It is then available through the API, the MCP server
+and the eval runner without further wiring.
 
 ## Strategy
 
-Where the project stands against the market, and a prioritised roadmap: [docs/STRATEGY.md](docs/STRATEGY.md).
+Where the project stands and a prioritised roadmap: [docs/STRATEGY.md](docs/STRATEGY.md); market and
+gap analysis: [docs/MARKET_ANALYSIS.md](docs/MARKET_ANALYSIS.md).
 
 ## Evaluations
 

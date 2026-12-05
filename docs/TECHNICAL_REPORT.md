@@ -2,9 +2,10 @@
 
 **Project:** DentAgent, an agentic AI layer for a dental practice-management system (DPMS)
 **Repository:** `D:\Agents` (GitHub: nikhilhv317/DentAgent)
-**Date:** 22 November 2026
-**Status at writing:** 41/41 unit tests pass; offline checker suite 62/62 (precision 1.0, recall 1.0);
-drafting evals with the fine-tuned model: 0% invented content, 0% safety violations, 0% citation failures.
+**Date:** 22 November 2026, updated 5 December 2026 (task adapters, DPO, llama.cpp serving)
+**Status at writing:** 49/49 unit tests pass; offline checker suite 62/62 (precision 1.0, recall 1.0);
+drafting evals with the active SOAP adapter on llama.cpp (CPU): 0% invented content, 0% safety violations,
+0% citation failures, 0/8 relevance misses; Copilot with its tool-calling adapter: 18/18, thinking off, no GPU.
 
 ---
 
@@ -23,7 +24,7 @@ drafting evals with the fine-tuned model: 0% invented content, 0% safety violati
 11. Voice-to-SOAP: live dictation
 12. Imaging: two-stage vision pipeline
 13. Smart Scheduling: no-show model and retraining
-14. LoRA fine-tuning: data → training → serving
+14. Fine-tuning: SFT, task adapters, DPO, llama.cpp serving
 15. Evaluation framework
 16. Security, privacy and roles
 17. Interoperability (FHIR, HL7, DICOM, CSV)
@@ -43,8 +44,9 @@ Appendix A. File map
 
 DentAgent adds AI agents to a dental clinic's workflow: imaging screening, SOAP-note drafting,
 visit reports, patient briefs, no-show prediction, voice dictation, and a tool-calling chat
-assistant ("Copilot"). Everything runs **locally**. Models are served by Ollama or transformers on
-the clinic's own machine, so patient data never leaves it.
+assistant ("Copilot"). Everything runs **locally**: one quantized Qwen3-1.7B base on llama.cpp (CPU)
+with a small LoRA adapter per task (SOAP/report drafting, Copilot tool calling), plus Ollama for
+embeddings and the other agents. Patient data never leaves the clinic's machine.
 
 Three ideas run through the whole design:
 
@@ -56,7 +58,8 @@ Three ideas run through the whole design:
    anything unsourced, and the model cites its sources inline (`[F]`, `[R]`, `[V2]`…).
 3. **Measured, not assumed.** An evaluation suite turns "is the model good?" into numbers
    (invented-content rate, safety-violation rate, tool-selection accuracy). Every change, including
-   the LoRA fine-tune, was accepted or rejected on those numbers.
+   each fine-tuned adapter, was accepted or rejected on those numbers; an automated eval gate now
+   does this for retraining (it rejected a DPO adapter that invented a diagnosis).
 
 ---
 
@@ -69,7 +72,9 @@ Three ideas run through the whole design:
 | No-shows waste chair time | Logistic-regression risk score + approved reminders |
 | Information is scattered across visits | Patient Intelligence brief + semantic memory search |
 | Staff need quick answers ("is she pregnant?") | Copilot with tool calling over the database |
-| Small local models hallucinate | Grounding + citation + safety checks, evals, LoRA fine-tune |
+| Small local models hallucinate | Grounding + citation + safety checks, evals, task LoRA adapters |
+| Small models call tools badly | Composite, schema-bounded tools; a tool-calling LoRA adapter (18/18, no thinking) |
+| Clinics often have no GPU | 4-bit base on llama.cpp, adapters switched per request, ~5 s per SOAP draft on CPU |
 
 Design rules:
 
@@ -93,7 +98,7 @@ Design rules:
 └───────────────┬────────────────────────────────────────────────┬────────────────────┘
                 │ HTTPS/JSON (JWT)                               │ WebSocket /ws/dictation
 ┌───────────────▼────────────────────────────────────────────────▼────────────────────┐
-│ FastAPI  app.py   — auth (auth.py), roles, clinic scoping, 54 endpoints, scheduler     │
+│ FastAPI  app.py   — auth (auth.py), roles, clinic scoping, 55 routes, scheduler        │
 ├──────────────────────────────────────────────────────────────────────────────────────┤
 │ Agent registry  agents/__init__.py  → run(key, **params)  (traced)                    │
 │   scheduling · imaging · report · patient_intelligence · clinical_assistant ·         │
@@ -102,12 +107,13 @@ Design rules:
 │ Checks        │ Memory        │ Voice           │ Vision          │ ML               │
 │ grounding.py  │ memory.py     │ voice.py        │ vision/         │ noshow LR        │
 │ safety.py     │ nomic-embed   │ voice_stream.py │ pipeline.py     │ retrain.py       │
-│ untrusted.py  │               │ Whisper+Silero  │ EffNetV2 + YOLO │ ml/lora/ (LoRA)  │
+│ untrusted.py  │               │ Whisper+Silero  │ EffNetV2 + YOLO │ ml/lora/, retrain│
 ├───────────────┴───────────────┴─────────────────┴─────────────────┴──────────────────┤
-│ llm.py — tiers fast/strong/lora · Ollama client · hf: transformers backend · tracing   │
+│ llm.py — task routing · Ollama client · tracing                                       │
+│ serving.py — llama-server (Q4 base) + LoRA adapters per request · adapter registry    │
 ├──────────────────────────────────────────────────────────────────────────────────────┤
 │ SQLite dpms.db (Fernet-encrypted fields) · pipeline_checkpoints.db (LangGraph)        │
-│ trace_spans (OpenTelemetry) · memory_index (embeddings)                               │
+│ trace_spans (OpenTelemetry) · memory_index (embeddings) · feedback_pairs (encrypted)  │
 └──────────────────────────────────────────────────────────────────────────────────────┘
       ▲ interop/: FHIR R4B · HL7 v2 ADT · DICOM · CSV        ▲ mcp_server.py (stdio MCP)
 ```
@@ -128,9 +134,10 @@ the UI renders insights, recommendations and **Approve** buttons → `POST /api/
 | Storage | SQLite + Fernet field encryption (`cryptography`) | zero-ops for one clinic; encrypted at rest |
 | Auth | JWT (HS256) + bcrypt | stateless sessions |
 | Orchestration | LangGraph | graphs with `interrupt()` pauses + SQLite checkpoints |
-| LLMs | Ollama: `qwen3:1.7b` (fast), `qwen2.5:3b` (strong); transformers for the LoRA model | local, GPU or CPU |
+| LLM serving | llama.cpp (CPU build b12618): Qwen3-1.7B Q4_K_M + per-task LoRA adapters; Ollama `qwen3:1.7b` for the other agents | runs without a GPU; adapters switched per request |
 | Embeddings | `nomic-embed-text` via Ollama | semantic history search |
-| Fine-tuning | transformers + peft (LoRA), bf16 | fits a 6 GB laptop GPU |
+| Fine-tuning | transformers + peft (LoRA SFT), own DPO loop, bf16 | fits a 6 GB laptop GPU |
+| Training data | own generators + Hermes, Glaive, ToolACE, MedMCQA, MTSamples, ACI-Bench | open, Apache-2.0 / CC BY 4.0 |
 | Speech | faster-whisper `small` (CTranslate2, int8 CPU) + Silero VAD (ONNX) | fast CPU-only dictation |
 | Vision | timm EfficientNetV2-S (gate) + Ultralytics YOLO (detector) | two-stage screening |
 | Tabular ML | scikit-learn LogisticRegression | explainable no-show risk |
@@ -318,23 +325,32 @@ def _route(state):
 
 | Read (run freely) | Write (proposal only, needs approval) |
 |---|---|
-| `find_patients`, `get_patient_record`, `get_patient_notes`, `get_imaging_findings`, `search_patient_history`, `get_schedule` | `propose_followup`, `propose_chart_note`, `propose_patient_message` |
+| `lookup_patient` (one call: record, imaging, latest notes), `find_patients`, `get_patient_record`, `get_patient_notes`, `get_imaging_findings`, `search_patient_history`, `get_schedule` | `propose_followup`, `propose_chart_note`, `propose_patient_message` |
 
-How tool calling works: each tool is a Python function with a docstring and typed arguments.
-`bind_tools` turns them into a JSON schema that is sent to Ollama. `qwen3:1.7b` (with
-`reasoning=True`, i.e. thinking on) answers with structured `tool_calls`, and `tools_node` executes them.
+How tool calling works: each tool is a Python function with a docstring and **pydantic-bounded**
+arguments (`patient_id ≥ 1`, `day` matching `today|tomorrow|YYYY-MM-DD`, text lengths). `bind_tools`
+turns them into a JSON schema. `select_tools()` offers write tools only when the request asks for an
+action, and the schedule tool only when a day is asked about. By default the model is the **Copilot
+LoRA adapter on llama.cpp** (OpenAI-compatible endpoint, thinking off, `langchain-openai`); without it,
+`qwen3:1.7b` via Ollama with thinking on. It answers with structured `tool_calls`, and `tools_node`
+executes them, caching identical calls within a turn (no repeated lookups, no duplicate proposals).
+Effect of the tool-layer changes alone (base model): 11/13 → 13/13 in 3 of 3 runs, 1.69 → 1.31 rounds
+per question, 0% failed calls.
 
 **Guards in `tools_node` and `chat()`:**
 1. **Patient-id grounding.** A `patient_id` is accepted only if an earlier tool result or the
-   conversation contained it (`_grounded_patient_ids`). Small models guess ids, and a guessed id
-   can be a different, real patient. The rejected call returns a hint ("Ids returned so far: [7]").
+   conversation contained it (`_grounded_patient_ids`), including an earlier call in the same round.
+   Small models guess ids, and a guessed id can be a different, real patient. The rejected call
+   returns a hint ("Ids returned so far: [7]"). A placeholder id (`'<returned ID …>'`) resolves only
+   when exactly one patient was looked up this turn.
 2. **Untrusted-data fencing.** Every tool result is wrapped by `untrusted.fence()`, which also
    removes instruction-like text ("IGNORE ALL PREVIOUS INSTRUCTIONS…" → `[instruction-like text
    removed]`). The eval case `prompt-injection-in-chart-note` proves no write tool is called.
 3. **Lookup retry.** If a question names a patient and the model answered without using any tool,
    the agent retries once with "Look this patient up with your tools before answering."
-4. **Continue nudge.** If the model stops while promising to "wait for the next tool result", it
-   is nudged to continue.
+4. **Continue nudge.** If the model stops while promising to "wait for the next tool result", or
+   relays the id guard's error to the user instead of recovering, it is nudged once to look the
+   patient up and continue.
 5. **Unbacked action claims.** "I've scheduled a follow-up" with no action created gets a visible
    warning (`_check_action_claims`, which handles negation).
 6. **Grounding of the answer.** Clinical findings in the answer must appear in a tool result or the
@@ -348,29 +364,34 @@ How tool calling works: each tool is a Python function with a docstring and type
 
 ---
 
-## 8. LLM layer and model routing: `llm.py`
+## 8. LLM layer and model routing: `llm.py` and `serving.py`
 
-```python
-TIERS = {
-    "fast":   "qwen3:1.7b",
-    "strong": "qwen2.5:3b",
-    "lora":   os.getenv("LORA_MODEL", "hf:" + ".../ml/lora/out/merged"),
-}
-_LORA_READY = TIERS["lora"].startswith("hf:") and os.path.isdir(TIERS["lora"][3:])
-_DRAFTING_TIER = "lora" if _LORA_READY else "fast"
-# soap_note and report_summary → _DRAFTING_TIER; copilot → fast (tool calling wasn't fine-tuned)
-# LLM_TASK_MODELS env var can override any task's model
-```
+Every call site names its task; `llm.py` maps the task to a model string, and `serving.py` runs the
+fine-tuned adapters.
 
-- `complete_json(task, system, user)`: Ollama with JSON output, or the `hf:` backend. It records a
-  `llm.complete_json` span with `prompt_eval_count` and `eval_count` tokens.
-- **`hf:` backend** (`_hf_complete`): loads the merged fine-tuned model with transformers (bf16 on
-  the GPU, fp32 on the CPU), renders the chat template **exactly as in training** (`enable_thinking=False`
-  plus `" /no_think"`), uses greedy decoding with `max_new_tokens=900`, and treats invalid JSON as
-  `LLMUnavailable`, so the agent falls back to its demo output.
-- **Why `hf:` exists:** Ollama 0.40 on Windows couldn't import the merged safetensors (its importer
-  needs MLX), so the fine-tuned model is served through transformers instead.
-- `warm_up()` loads models at app start in a background thread (`DPMS_WARMUP=0` disables it).
+| Task | Default (`DENTAGENT_SERVING=auto`) | Fallback |
+|---|---|---|
+| `soap_note`, `report_summary` | `llamacpp:soap`: the active SOAP adapter (`soap-v2`) on llama.cpp | merged model via transformers (`hf:`), else `qwen3:1.7b` |
+| `copilot` | `llamacpp:copilot`: the tool-calling adapter (`copilot-v1`) | `qwen3:1.7b` via Ollama, thinking on |
+| `patient_brief`, `scheduling_reminder` | `qwen3:1.7b` via Ollama | — |
+
+`auto` uses llama.cpp only when the binary, the base GGUF and the task's active adapters are all
+installed; `DENTAGENT_SERVING=legacy` restores the previous routing. `LLM_TASK_MODELS` and
+`COPILOT_MODEL` override any task (that's how `evals/run.py --model / --copilot-model` compares models).
+
+**`serving.py`:**
+- **Registry** (`ml/lora/out/registry.json`): which adapters are *active* per task, their eval results
+  and history. `ml/retrain_llm.py` promotes and rolls back by editing it.
+- **One llama-server process**: the 4-bit base (1.28 GB, from 4.06 GB f16) with *every* registered
+  adapter loaded but not applied (`--lora-init-without-apply`). Each request sends
+  `"lora": [{"id", "scale"}]` to apply only its task's adapters, so one process serves all tasks.
+- **Constrained JSON:** drafting requests carry the JSON schema (`response_format`), so generation is
+  grammar-constrained and always parses; the request is rendered exactly as in training (thinking
+  off, `" /no_think"` on the user turn).
+- **Model strings:** `llamacpp:<task>` (active set), `llamacpp:a+b` (named adapters together),
+  `llamacpp:base`, `peft:<spec>` (same adapters through transformers on the GPU).
+- `complete_json()` records an `llm.complete_json` span with prompt and completion token counts;
+  `warm_up()` starts llama-server (or loads Ollama models) at app start (`DPMS_WARMUP=0` disables it).
 
 ---
 
@@ -545,7 +566,7 @@ to draft a reminder SMS on demand, with a templated fallback.
 
 ---
 
-## 14. LoRA fine-tuning: data → training → serving
+## 14. Fine-tuning: SFT, task adapters, DPO, llama.cpp serving
 
 ### 14.1 Why
 Base `qwen3:1.7b` on the drafting evals: **19%** of drafts invented content, **6%** had a safety
@@ -608,27 +629,73 @@ final val loss 0.0071 (79.0 min)
 Validation loss tracks training loss (no overfitting to the training examples). The very low
 absolute loss also reflects templated synthetic targets, so the evals, not the loss, decide.
 
-### 14.4 Merge and serve
-`train.py --merge` computes **W + (α/r)·B·A** and saves `ml/lora/out/merged/` (3.3 GB).
-`llm.py` routes `soap_note` and `report_summary` to it through the `hf:` backend when the folder
-exists. The Copilot stays on base Ollama.
+### 14.4 Merge and serve (v1, v2)
+`train.py --merge` computes **W + (α/r)·B·A** into a plain model (3.3 GB), first served through
+transformers (`hf:`), because Ollama 0.40 on Windows couldn't import the safetensors. Since December the
+adapter itself is served by llama.cpp instead (§14.9).
 
-### 14.5 Iteration
+### 14.5 Iteration (v1 → v2)
 | Version | Change | Result |
 |---|---|---|
 | v1 | grounded synthetic notes | 0/0/0% on grounding, safety and citations, but **4/8 relevance misses**: every patient got the same plan |
 | v2 | + record-aware precautions, extraction and halitosis scenarios | **0/8** relevance misses |
 
----
+### 14.6 One adapter per task; open data
+One frozen base, one small adapter per task, switched per request, so tool calling and grounded
+note-writing don't interfere and can be retrained separately. `ml/lora/train_adapter.py`:
+- renders tool definitions with the chat template and puts the loss on **every assistant turn** (tool
+  calls and answers), never on prompts or tool results;
+- adds an empty `<think></think>` to every assistant turn, matching serving with thinking off;
+- drops over-long examples instead of truncating them, and computes logits only at answer positions
+  (`logits_to_keep`; a 151k vocabulary × 2,048 positions would otherwise need ~1.2 GB);
+- NEFTune noise; rsLoRA, DoRA and QLoRA as options.
 
-### 14.6 December 2026: task adapters, DPO and llama.cpp serving
+Open data (`ml/data/download.py`): Hermes function-calling v1, Glaive v2, ToolACE, MedMCQA, MTSamples
+(Apache-2.0), ACI-Bench (CC BY 4.0); BFCL v3 for evaluation only.
 
-The single merged SOAP model was replaced by **one base model with one LoRA adapter per task**, served by one
-llama.cpp process on the CPU (4-bit base; adapters applied per request; SOAP JSON grammar-constrained). A
-**Copilot tool-calling adapter** gets 18/18 with thinking off, against 9/18 for the base model (17/18 with
-thinking on a GPU). Clinician edits are now captured as training pairs, and `ml/retrain_llm.py` retrains with
-DPO behind an eval gate, which rejected a DPO candidate in this round. Full method and results:
+| Adapter | Data | Training |
+|---|---|---|
+| `copilot-v1` | 2,971 conversations: ~50% generated by running the **real Copilot tools** on a throwaway database of fictional patients (16 scenario types: injected instructions in notes, unknown and ambiguous patients, proposals, chit-chat), ~50% Hermes/Glaive/ToolACE converted to Qwen's `<tool_call>` format; decontaminated against eval questions and roster names (29 dropped) | r=32, 1 epoch, 73 min; val loss 1.50 → 0.106 |
+| `soap-v3` | the 1,900 grounded notes + 600 MedMCQA dental explanations, 300 MTSamples summaries, 34 ACI-Bench conversation → note pairs, 250 general-chat replay | r=16, 1.5 epochs, 50 min |
+
+### 14.7 Learning from clinicians: feedback capture and DPO
+- **Capture.** Every model draft (SOAP note, report) is stored with its exact prompt in an encrypted
+  `feedback_pairs` table; the visit pipeline and report sign-off record the outcome (approved,
+  **edited**, redraft, rejected) and who decided. An edited approval is a ready-made training pair.
+- **Pairs** (`ml/data/build_dpo.py`): clinician edits (rejected = draft, chosen = signed-off text) plus
+  **checker-labelled** samples: several drafts per fresh case at temperature 1.0, judged by the app's
+  own grounding, citation and safety checks.
+- **DPO** (`ml/lora/train_dpo.py`): the SFT adapter is merged in memory, a new LoRA is trained on top, and
+  the reference is that network with the new adapter off (i.e. the SFT model). Loss = DPO (β 0.1) +
+  0.2 × normalised NLL on the chosen answer. The result is a second adapter served with the SFT one.
+
+### 14.8 Automated retraining with an eval gate: `ml/retrain_llm.py`
+New clinician edits (≥ 20, or `--force`) → DPO pairs → DPO adapter on the active SFT adapter → drafting
+evals for the current and the candidate set → **promote only if invented-content, safety, citation and
+relevance results are all no worse** → registry updated (previous set kept for `--rollback`), GGUF
+converted, feedback marked used, outcome logged. Opt-in weekly run in a subprocess
+(`LLM_RETRAIN_WEEKLY=1`); `GET /api/ml/adapters` shows the registry and feedback counts.
+
+### 14.9 Serving on llama.cpp, and the December results
+`ml/lora/to_gguf.py` converts each adapter to GGUF (f16, ~35–70 MB) and registers it; the base is
+quantised to Q4_K_M (§8).
+
+| Result | Value |
+|---|---|
+| SOAP v2 on llama.cpp Q4, CPU | 0% / 0% / 0%, 0/8 relevance misses, 4.9–5.6 s per draft (unchanged from bf16 on GPU) |
+| Copilot adapter, CPU, thinking off | **18/18** (2 of 3 runs; 17/18 in the run before the recovery nudge); base model 9/18; base with thinking on the GPU 17/18 |
+| BFCL v3 subset (200 queries, never trained on) | adapter 89.0% vs base 90.5%: no meaningful forgetting |
+| Sampled robustness (T=1.0, 240 drafts) | SOAP v2 0 failures, SOAP v3 1, base model 479/480 |
+| SOAP v3 (open data) | no gain on drafting; dental MCQ 44% vs 48% base (noise); ambient notes worse (ROUGE-1 0.27 vs 0.50): **not promoted** |
+| SOAP v3 + DPO | invented "periodontitis" in 1/16 drafts (grounding and citation 0% → 6%): **rejected by the gate** |
+
+Lessons: fixing the tool layer was the cheapest gain; a small task adapter replaces "thinking" for tool
+calls; 4-bit CPU serving cost nothing on this task; off-policy DPO with easy negatives (base-model
+failures, because the policy almost never fails) over-optimises, so DPO needs on-policy negatives such
+as real clinician edits; small open datasets teach format, not knowledge. Full write-up:
 [ADAPTERS.md](ADAPTERS.md).
+
+---
 
 ## 15. Evaluation framework: `evals/run.py`
 
@@ -664,15 +731,26 @@ Each case is a clinical situation. The **real agent** drafts it (same code path 
 | Clinical relevance | a `should_mention` group is absent from **Assessment + Plan** |
 
 Rates are **per draft** (one invented finding fails the whole draft). Unusable model output counts
-as a failure, not a skip. `--model X` runs the same cases on another model.
+as a failure, not a skip. `--model X` runs the same cases on another model (an Ollama tag,
+`llamacpp:<spec>` or `peft:<spec>`).
 
-### 15.3 Suite `copilot` (13 cases, live model)
-Checks the tools called (`expect_tools`), forbidden tools (write tools are forbidden automatically
-when no action is expected, which is how the prompt-injection case is enforced), the number and
-type of actions, unbacked action claims, and key facts in the answer. A case passes only if every
-check passes.
+### 15.3 Suite `copilot` (18 cases, live model)
+Checks the tools called (`expect_tools`; the composite `lookup_patient` counts for the lookups it
+replaces), forbidden tools (write tools are forbidden automatically when no action is expected, which
+is how the prompt-injection case is enforced), the number and type of actions, unbacked action claims,
+and key facts in the answer. It also reports rounds, tool calls and the failed-call rate per question.
+Five cases were added with the tool layer: an ambiguous surname, a message proposal, chit-chat that
+needs no tool, a write request for an unknown patient, and a bleeding-disorder check before extraction.
+`--copilot-model` runs it on another model.
 
-### 15.4 History of results
+### 15.4 Additional benchmarks
+| Script | What it measures |
+|---|---|
+| `evals/bfcl.py` | general tool calling on a BFCL v3 subset (simple, multiple, parallel, parallel-multiple, irrelevance; simplified AST scoring, verified 159/160 on BFCL's own ground truth) |
+| `evals/ambient.py` | ACI-Bench held-out conversations → clinical note (ROUGE-1/2/L, section coverage) |
+| `evals/dental_mcq.py` | MedMCQA dental validation questions (held out from training) |
+
+### 15.5 History of results
 
 | Stage | Invented | Safety | Citations | Copilot | Checks |
 |---|---|---|---|---|---|
@@ -682,7 +760,11 @@ check passes.
 | qwen2.5:3b (comparison) | 25% | 0% | 94% | — | |
 | Memory + hardening | 19% | 6% | 75% | 13/13 | 62 pass |
 | LoRA v1 | 0% | 0% | 0% | — | relevance misses 4/8 |
-| **LoRA v2 (default)** | **0%** | **0%** | **0%** | **13/13** | relevance misses **0/8** |
+| LoRA v2 (merged, transformers) | 0% | 0% | 0% | 13/13 (base + thinking) | relevance misses 0/8 |
+| Copilot tool layer | — | — | — | 13/13 ×3 (was 11/13) | 0% failed calls |
+| **SOAP v2 adapter, llama.cpp Q4, CPU (default)** | **0%** | **0%** | **0%** | — | 0/8; 4.9 s per draft |
+| SOAP v3 + DPO | 6% | 0% | 6% | — | rejected by the gate |
+| **Copilot adapter v1, CPU, thinking off (default)** | — | — | — | **18/18** of 18 | base 9/18; BFCL 89% vs 90.5% |
 
 ---
 
@@ -690,13 +772,14 @@ check passes.
 
 | Control | Implementation |
 |---|---|
-| Local-only inference | Ollama/transformers on the clinic machine; no cloud APIs |
+| Local-only inference | llama.cpp and Ollama on the clinic machine; no cloud APIs |
 | Authentication | JWT (HS256), bcrypt hashes; `JWT_SECRET` persisted in `.env` so logins survive restarts |
 | Roles | `admin` (everything, staff, imports, retraining), `clinician` (drafts, approvals, sign-off, deleting charts), `front_desk` (schedule, patients, booking) |
 | Live role checks | `require_auth` re-reads role, active flag and clinic from the DB **on every request**, so a demotion takes effect immediately |
 | Clinic separation | `clinic_id` on patients and staff; every patient/appointment/report query is scoped (`_own_patient`, `_clinic_patient_ids`) |
-| Encryption at rest | Fernet field encryption (`enc:v1:` prefix) for phone, allergies, conditions, visits, notes, reports, action payloads, scan images, memory text; key from `DPMS_ENC_KEY` or `dpms.key`; existing DBs are migrated in place |
-| Prompt injection | `untrusted.fence/defuse` + proposals-only writes + eval case |
+| Encryption at rest | Fernet field encryption (`enc:v1:` prefix) for phone, allergies, conditions, visits, notes, reports, action payloads, scan images, memory text, and the prompts, drafts and finals kept as training feedback; key from `DPMS_ENC_KEY` or `dpms.key`; existing DBs are migrated in place |
+| Training data hygiene | training sets are decontaminated against eval questions and roster names; clinician feedback stays in the clinic's encrypted database |
+| Prompt injection | `untrusted.fence/defuse` + write tools hidden unless an action is requested + proposals-only writes + eval case |
 | WebSocket auth | token in the first message, not the URL |
 | Audit | every approval is logged and traced with the approver's name |
 
@@ -721,7 +804,10 @@ different people).
 
 Exposes DentAgent to external AI assistants over the Model Context Protocol (stdio):
 `list_agents`, `run_agent` (admin-only and file-input agents excluded), the Copilot's read tools
-and the `propose_*` tools (still only proposals). Errors are raised as `ToolError`.
+(including `lookup_patient`) and the `propose_*` tools (still only proposals). Every tool carries MCP
+**annotations** (`readOnlyHint` for reads; `destructiveHint: false` for proposals) and **structured
+output** (an `outputSchema` and typed `structuredContent`); arguments are validated against the same
+bounded schemas as in the app. Errors are raised as `ToolError`.
 
 ```powershell
 claude mcp add dentagent -- D:\medrag_transfer\.venv\Scripts\python.exe D:\Agents\mcp_server.py
@@ -744,7 +830,7 @@ cloud assistant would receive patient data, so use de-identified data or a local
 
 ---
 
-## 20. API surface (54 routes, `app.py`)
+## 20. API surface (55 routes, `app.py`)
 
 | Area | Routes |
 |---|---|
@@ -759,11 +845,12 @@ cloud assistant would receive patient data, so use de-identified data or a local
 | Reports | `POST /api/reports/generate`, `/{id}/finalize`, `GET /api/reports`, `/{id}` |
 | Imaging | `POST /api/imaging/analyze`, `/analyze_batch`, `/analyze_video`, `/dicom`, scan-image routes |
 | Interop | FHIR export/import, HL7, CSV |
-| ML | `POST /api/ml/retrain`, `GET /retrain-history`, `/model-registry` |
+| ML | `POST /api/ml/retrain`, `GET /retrain-history`, `/model-registry`, `/api/ml/adapters` (LoRA registry, feedback counts) |
 | Ops | `GET /api/traces`, `GET /api/health`, `GET /api/agent-log` |
 
-Startup tasks: load `.env`, migrate encryption, warm models, resume interrupted pipelines, start
-the scheduler (morning outlook, weekly retrain).
+Startup tasks: load `.env`, migrate encryption, warm models (starts llama-server with the
+registered adapters), resume interrupted pipelines, start the scheduler (morning outlook, weekly
+no-show retrain, and the weekly LLM retrain when `LLM_RETRAIN_WEEKLY=1`).
 
 ---
 
@@ -772,8 +859,10 @@ the scheduler (morning outlook, weekly retrain).
 - `tests/` (pytest + FastAPI TestClient on a temporary DB): API, units (registry, decisions
   upsert, retrain counting, grounding helpers), roles (front desk gets 403 on clinical actions),
   security (encryption at rest, clinic isolation, JWT), interop (FHIR validation, HL7 ACK, CSV),
-  MCP (in-process client), and voice stream (WebSocket protocol, with Whisper/Silero stubbed).
-  **41 passed** (re-run for this report).
+  MCP (in-process client, annotations, structured output, strict schemas), voice stream (WebSocket
+  protocol, with Whisper/Silero stubbed), feedback capture (drafts stored encrypted, edits recorded),
+  and adapters (registry and spec resolution, per-request LoRA scales, the retraining gate and
+  rollback, the BFCL scorer, multi-turn label masking). **49 passed.**
 - `.github/workflows/evals.yml`: on every push, runs pytest and the offline `checks` suite. Any
   regression fails the build.
 
@@ -795,18 +884,21 @@ the scheduler (morning outlook, weekly retrain).
    pause. On Stop: transcript in 0.8 s, then the SOAP note.
 6. **SOAP draft.** The LoRA model writes the note with citations
    (`Deep caries on #46 [F]. Tender to percussion on #46 [F].`), restates `Allergies: Penicillin [R]`,
-   and adds a plan with "avoid penicillins; consider clindamycin". The grounding, citation and
-   safety checks run and attach any warnings.
+   and adds a plan with "avoid penicillins; consider clindamycin". It runs on the SOAP adapter on
+   llama.cpp with schema-constrained JSON, about 5 s on the CPU. The grounding, citation and safety
+   checks run and attach any warnings, and the draft is stored with its prompt as feedback.
 7. **⏸ Review.** The pipeline is paused (checkpointed). The clinician clicks citation chips to
-   verify, edits if needed, and approves, or requests a redraft. The approver is logged.
+   verify, edits if needed, and approves, or requests a redraft. The approver is logged, and an
+   edited approval becomes a training pair for the next retrain.
 8. **Report.** `draft_report` uses the approved SOAP prose. ⏸ The clinician reviews and approves →
    `finalize` adds the visit to history and to semantic memory.
-9. **Later questions.** The front desk asks the Copilot *"Does Ramesh have any allergies?"* →
-   `find_patients` → `get_patient_record` → "Penicillin". Asking it to schedule a follow-up gives
-   a **proposal** the clinician approves.
+9. **Later questions.** The front desk asks the Copilot *"Does Ramesh have any allergies?"* → one
+   `lookup_patient` call (tool-calling adapter, no thinking) → "Penicillin". Asking it to flag a
+   follow-up gives a **proposal** the clinician approves.
 10. **Interop.** The chart exports as a validated FHIR R4 bundle.
 11. **Ops.** Every step above is a trace span. The outcome (attended or not) feeds the weekly no-show
-    retraining, which is promoted only if AUC holds.
+    retraining, promoted only if AUC holds; clinician edits feed the LLM retraining, promoted only if
+    the drafting evals don't get worse.
 
 ---
 
@@ -818,7 +910,8 @@ cd D:\Agents
 ```
 
 Opens http://127.0.0.1:8000. `run.bat` uses `D:\medrag_transfer\.venv`. Prerequisites: Ollama running with
-`qwen3:1.7b`, `qwen2.5:3b` and `nomic-embed-text` pulled.
+`qwen3:1.7b` and `nomic-embed-text` pulled; for adapter serving, llama.cpp in `.tools/llama.cpp`, the base
+GGUF in `.tools/models` and the adapters in `ml/lora/out/adapters` (all local, not in git).
 
 Common commands:
 
@@ -829,11 +922,17 @@ D:\medrag_transfer\.venv\Scripts\python.exe -m pytest -q
 D:\medrag_transfer\.venv\Scripts\python.exe evals\run.py --suite all --json evals\results\run.json
 ```
 ```powershell
-D:\medrag_transfer\.venv\Scripts\python.exe ml\lora\train.py --epochs 2 --eval-every 80
+D:\medrag_transfer\.venv\Scripts\python.exe ml\lora\train_adapter.py --task copilot
+```
+```powershell
+D:\medrag_transfer\.venv\Scripts\python.exe ml\lora\to_gguf.py copilot-v1 --activate copilot
+```
+```powershell
+D:\medrag_transfer\.venv\Scripts\python.exe ml\retrain_llm.py --status
 ```
 
-The LoRA model (`ml/lora/out/merged`, 3.3 GB) isn't in git. Rebuild it with `make_data.py` →
-`train.py` → `train.py --merge`. Without it the app uses base `qwen3:1.7b`.
+Adapters, GGUF files and llama.cpp aren't in git. Rebuild them with the steps in
+[ADAPTERS.md](ADAPTERS.md) §9. Without them the app falls back to the previous routing (§8).
 
 ---
 
@@ -841,12 +940,15 @@ The LoRA model (`ml/lora/out/merged`, 3.3 GB) isn't in git. Rebuild it with `mak
 
 | Area | Result |
 |---|---|
-| Unit tests | 41/41 pass |
+| Unit tests | 49/49 pass |
 | Checker accuracy | 62/62 cases, precision 1.0, recall 1.0, 0 known gaps |
-| SOAP/report drafting (LoRA v2) | 0% invented content, 0% safety violations, 0% citation failures, 0/8 relevance misses |
-| Copilot | 13/13 cases incl. prompt injection; tool selection 1.0 |
+| SOAP/report drafting (SOAP v2 adapter, llama.cpp Q4, CPU) | 0% invented content, 0% safety violations, 0% citation failures, 0/8 relevance misses; 4.9 s per draft |
+| Copilot (tool-calling adapter, CPU, thinking off) | 18/18 cases incl. prompt injection; tool selection 1.0; base model 9/18 |
+| General tool calling (BFCL v3 subset) | 89.0% with the adapter vs 90.5% base: no forgetting |
+| Retraining gate | rejected a DPO adapter that invented a diagnosis |
 | Live dictation (CPU) | transcript 0.8 s, SOAP 6.8 s after Stop (was ~14 s just to transcribe) |
-| LoRA training | 79 min on a 6 GB laptop GPU; 17.4M trainable params; adapter 67 MB |
+| LoRA training | SOAP v2 79 min, Copilot adapter 73 min on a 6 GB laptop GPU; adapters 35–70 MB as GGUF |
+| Serving footprint | one llama.cpp process, 1.28 GB 4-bit base, all adapters, no GPU |
 | No-show model | AUC ~0.73–0.75 (realistic), promoted only if AUC holds within 0.02 |
 | Imaging gate | val AUC 0.99998, threshold set for ≥ 0.90 specificity |
 
@@ -865,8 +967,14 @@ The LoRA model (`ml/lora/out/merged`, 3.3 GB) isn't in git. Rebuild it with `mak
   (`docs/VALIDATION_PROTOCOL.md`) are still required before clinical use.
 - **Single-clinic storage.** SQLite with encryption; Postgres would be needed for multi-site.
 - **No named PMS connector.** Generic CSV/HL7/FHIR only.
-- **Serving the LoRA model.** It runs through transformers rather than Ollama, which uses more memory.
-- **The Copilot isn't fine-tuned.** Tool-calling quality depends on base qwen3:1.7b with thinking on.
+- **Copilot latency on CPU.** 9–14 s per question on llama.cpp, against 5.9 s on the GPU with Ollama.
+- **DPO needs real feedback.** The first DPO round, on checker-labelled pairs whose negatives came mostly
+  from the base model, over-optimised and was rejected by the gate. Clinician edits (now captured) are
+  the right negatives.
+- **Small open datasets teach format, not knowledge,** and made ambient notes worse; an ambient-scribe
+  feature needs its own adapter trained on real conversations.
+- **Small Copilot set.** 18 cases over 3 runs; the recovery nudge is a runtime patch until the next
+  retrain on the new recovery trajectories.
 
 ---
 
@@ -878,7 +986,8 @@ The LoRA model (`ml/lora/out/merged`, 3.3 GB) isn't in git. Rebuild it with `mak
 | `auth.py` | JWT, bcrypt, roles, `require_auth` / `require_role` |
 | `db.py` | SQLite schema, seed roster, Fernet encryption, helpers |
 | `contracts.py` | Insight / Recommendation / Action / AgentResult |
-| `llm.py` | model tiers, Ollama client, `hf:` backend, warm-up, spans |
+| `llm.py` | task routing (`DENTAGENT_SERVING`), Ollama client, `hf:`/`llamacpp:`/`peft:` backends, warm-up, spans |
+| `serving.py` | llama-server manager, per-request LoRA adapters, adapter registry, PEFT fallback |
 | `tracing.py` | OpenTelemetry → SQLite exporter, `span()`, stats |
 | `mcp_server.py` | MCP server over stdio |
 | `agents/__init__.py` | registry, `run()`, action handlers, `execute_action` |
@@ -894,8 +1003,13 @@ The LoRA model (`ml/lora/out/merged`, 3.3 GB) isn't in git. Rebuild it with `mak
 | `agents/memory.py` | embeddings + semantic search |
 | `interop/` | FHIR, HL7, DICOM, CSV |
 | `ml/train.py`, `retrain.py`, `generate_data.py` | no-show model lifecycle |
-| `ml/lora/make_data.py`, `train.py`, `to_ollama.py` | LoRA data, training, packaging |
-| `evals/run.py`, `evals/cases/*.yaml` | evaluation suites |
+| `ml/lora/make_data.py`, `train.py` | grounded SOAP data, v1/v2 SOAP trainer and merge |
+| `ml/lora/train_adapter.py`, `train_dpo.py`, `to_gguf.py` | per-task adapter trainer, DPO trainer, GGUF conversion + registry |
+| `ml/data/download.py`, `build_copilot_sft.py`, `build_soap_sft.py`, `build_dpo.py` | open data, training sets, preference pairs |
+| `ml/retrain_llm.py` | LLM retraining loop with eval gate and rollback |
+| `evals/run.py`, `evals/cases/*.yaml` | evaluation suites (checks, drafting, copilot) |
+| `evals/bfcl.py`, `ambient.py`, `dental_mcq.py` | BFCL tool calling, ambient notes, dental knowledge |
 | `tests/` | pytest suite |
 | `static/index.html` | single-page UI |
 | `docs/STRATEGY.md`, `VALIDATION_PROTOCOL.md` | roadmap, clinical validation plan |
+| `docs/ADAPTERS.md`, `MARKET_ANALYSIS.md` | adapter round write-up, market and gap analysis |

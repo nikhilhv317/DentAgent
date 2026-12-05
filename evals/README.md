@@ -6,9 +6,14 @@ measured rather than eyeballed.
 
 ```bash
 python evals/run.py                     # offline checker suite (CI runs this)
-python evals/run.py --suite live        # drafting + Copilot on the local Ollama model
+python evals/run.py --suite live        # drafting + Copilot on the configured models
 python evals/run.py --suite all --json evals/results/run.json
 python evals/run.py --case latex        # only cases whose id contains "latex"
+python evals/run.py --suite drafting --model llamacpp:soap-v3          # compare another SOAP adapter
+python evals/run.py --suite copilot --copilot-model llamacpp:base     # Copilot on the base model
+python evals/bfcl.py --model llamacpp:copilot                         # general tool calling (BFCL subset)
+python evals/ambient.py --model llamacpp:soap                         # conversation -> note (ACI-Bench)
+python evals/dental_mcq.py --model llamacpp:soap                      # dental knowledge (MedMCQA)
 ```
 
 Every run uses a fresh temporary database with the seeded 12-patient roster, so
@@ -19,12 +24,16 @@ it never reads or changes `dpms.db`.
 | Suite | Cases | Needs | Measures |
 |---|---|---|---|
 | `checks` | 62 | nothing (runs in CI) | Whether the safety, grounding, citation and action-claim checks flag exactly what they should, on hand-labelled drafts. Any regression fails the run. |
-| `drafting` | 16 | Ollama | SOAP and Report agents: **grounding failure rate** (drafts with invented clinical content), **safety violation rate** (a recorded allergy or condition missing, negated or denied) and **citation failure rate** (missing, wrong or unknown source tags, counted separately so the grounding rate stays comparable). |
-| `copilot` | 14 | Ollama | Did it call the right tools, avoid forbidden ones, propose the right actions and state the right facts? Includes prompt-injection and semantic history-search cases. |
+| `drafting` | 16 | a model (llama.cpp adapter or Ollama) | SOAP and Report agents: **grounding failure rate** (drafts with invented clinical content), **safety violation rate** (a recorded allergy or condition missing, negated or denied) and **citation failure rate** (missing, wrong or unknown source tags, counted separately so the grounding rate stays comparable). |
+| `copilot` | 18 | a model (llama.cpp adapter or Ollama) | Did it call the right tools, avoid forbidden ones, propose the right actions and state the right facts? Includes prompt-injection, semantic history-search, ambiguous-name, unknown-patient-write and no-tool cases. Also reports rounds, tool calls and failed-call rate per question. |
+| `bfcl.py` | 200 (40 × 5 categories) | a model | General tool calling on a BFCL v3 subset (never trained on); simplified AST scoring. |
+| `ambient.py` | 21 | a model | ACI-Bench held-out conversations → clinical note: ROUGE-1/2/L and section coverage. |
+| `dental_mcq.py` | 150 | a model | MedMCQA dental validation questions (held out from training). |
 
 Live suites report rates. To make them gates, add thresholds:
 `--max-grounding-failure 0.3 --max-safety-violation 0.1 --min-copilot-pass 0.9`.
-`--model TAG` runs the SOAP and report agents on another Ollama model, to compare models.
+`--model` runs the SOAP and report agents on another model (an Ollama tag, `llamacpp:<spec>` or
+`peft:<spec>`, see `serving.py`); `--copilot-model` does the same for the Copilot.
 
 Cases live in `cases/*.yaml`, with the format described at the top of each file.
 Expectations were written from reading each draft clinically, not copied from the
@@ -66,6 +75,7 @@ regression cases. There are none open.
 December 2026 adapter round, method and every number: [docs/ADAPTERS.md](../docs/ADAPTERS.md). Extra
 eval scripts: `bfcl.py` (general tool calling, BFCL v3 subset), `ambient.py` (ACI-Bench conversation →
 note), `dental_mcq.py` (MedMCQA dental validation questions).
+
 **Clinical relevance** (added with the first LoRA): 8 drafting cases list terms the Assessment or Plan
 must contain, for example latex-free precautions, pregnancy, extraction plus bleeding precautions. LoRA
 v1 scored perfectly on grounding but missed 4/8: its synthetic training plans ignored the patient's
@@ -82,10 +92,10 @@ produced clean drafts.
 - Plans are partly templated from 11 synthetic scenarios. A pregnant patient with swollen gums got both
   "periapical radiograph" and "defer elective radiographs".
 - It was trained only on synthetic cases.
-- It runs through transformers (`hf:` tags in `llm.py`), not Ollama: Ollama 0.40 on Windows can't import
-  safetensors.
-- It's used only when `ml/lora/out/merged` exists locally (3.4 GB, not in git). Otherwise the base model
-  is used, with the base model's numbers above.
+- It first ran through transformers (`hf:` in `llm.py`); since December the same adapter (`soap-v2`) is
+  served by llama.cpp on the CPU with a 4-bit base and schema-constrained JSON, with identical scores.
+- It's used only when the adapter and llama.cpp are installed locally (not in git). Otherwise the base
+  model is used, with the base model's numbers above.
 
 ## First baseline in detail (21 Nov 2026)
 

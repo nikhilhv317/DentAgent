@@ -160,9 +160,11 @@ Ranked by impact on whether a clinic would buy and keep it.
 11. **Compliance paperwork:** no HIPAA documentation or BAA template, no SOC 2, no DPDP Act data-processing
     terms, no penetration test. Encryption and roles exist in code; buyers want audits.
 12. **Model ceiling:**
-    - The base model has 1.7B parameters. The Copilot isn't fine-tuned and relies on retry nudges.
-    - The LoRA model runs through transformers, not an optimised server, so it uses more memory.
-    - A typical clinic PC has no GPU, so speed on clinic hardware is unproven, except voice, which runs on the CPU.
+    - The base model has 1.7B parameters. *Update (Dec 2026):* the Copilot now has its own tool-calling
+      adapter (18/18 with thinking off, against 9/18 for the base model).
+    - *Update:* the adapters now run on llama.cpp on the CPU (4-bit base, ~5 s per SOAP draft, 9–14 s per
+      Copilot question), so a clinic PC without a GPU works; Copilot latency is still higher than on a GPU.
+    - The adapters were trained mostly on generated cases; real clinician edits are now captured for retraining.
 13. **Clinic-facing product polish:**
     - a single-page web UI, with no tablet or mobile app for chair-side use;
     - no onboarding, no in-app analytics (time saved, notes drafted, no-shows prevented).

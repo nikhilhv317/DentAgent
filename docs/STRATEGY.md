@@ -1,6 +1,6 @@
 # DentAgent: where it stands, and where to take it
 
-*Assessment as of November 2026 (commit `d6db51d`, which added the agent registry). Market notes come from general knowledge up to mid-2026; check them before relying on them.*
+*Assessment as of November 2026 (commit `d6db51d`, which added the agent registry), with status updates for November and December 2026 at the end. Market notes come from general knowledge up to mid-2026; the sourced market analysis is in [MARKET_ANALYSIS.md](MARKET_ANALYSIS.md).*
 
 **In short:** the engineering patterns are ahead of where a prototype usually is. Specifically: human approval before any action, durable workflows, and checks on what the model writes. The product is behind the market. There is no voice input, no connections to other clinic systems, no evaluation data, and no clinical validation, and the models are small and slow. Being fully local is the strongest strategic card, and it isn't being used as a selling point yet.
 
@@ -13,7 +13,7 @@
 | **Durable visit pipeline** (LangGraph checkpoints, pause/resume, triggered by events) | Agents built into the workflow, not chatbots, are where agentic software is heading. Few dental tools chain scan → note → report like this. |
 | **Safety and grounding checks** on every draft, in all four drafting agents | Invented findings are the main barrier to AI-written clinical notes. A check you can point to is a selling point. |
 | **Tool-calling Copilot** with guarded writes and checked patient IDs | This is the current agent design: the model picks its tools, and code enforces the limits. |
-| **Agent registry** (`GET /api/agents`, `POST /api/agents/{key}/run`) | One list of all 8 agents, with parameter checks and admin-only controls. It's the base for exposing them to outside tools (see MCP below). |
+| **Agent registry** (`GET /api/agents`, `POST /api/agents/{key}/run`) | One list of all 9 agents, with parameter checks and admin-only controls. It's the base for exposing them to outside tools (see MCP below). |
 | **Explainable no-show model** (logistic regression, no demographic data) | This is the right call. Not every problem needs an LLM. |
 
 ## Gaps versus the market
@@ -70,13 +70,13 @@ numbers from [evals/](../evals/README.md):
 |---|---|---|---|
 | 1 | Evaluation set | ✅ Done | 92 cases (62 offline checker cases, 16 drafting, 14 Copilot). The offline suite and unit tests run in CI on every push. |
 | 2 | Citations | ✅ Done, deterministic | Every draft sentence carries a source tag. Each claim is checked against the source it cites, and the Objective may only cite today's sources. A timing check flags past findings stated as current. The NLI model wasn't installed: word-level checks against the cited source cover the gap that was listed. |
-| 3 | Faster, better model | ✅ Routing done | The GPU already runs qwen3:1.7b at ~3 s per draft (not 30–100 s). Tiers `fast` / `strong` / `lora`; measured qwen2.5:3b worse on grounding, so routing stays on 1.7B. |
+| 3 | Faster, better model | ✅ Done | Measured qwen2.5:3b worse on grounding, so 1.7B stays. December: one 4-bit base on llama.cpp with a LoRA adapter per task, on the **CPU**: SOAP drafts ~5 s with 0% failures, no GPU needed. |
 | 4 | Voice-to-SOAP | ✅ Done | Local faster-whisper (CPU int8; GPU when CUDA 12 libraries are present). Dictation → complaint and findings → grounded SOAP. |
 | 5 | Memory per patient | ✅ Done | `nomic-embed-text` semantic search over visits, notes and reports. Used by Patient Intelligence, SOAP context and a Copilot tool. |
-| 6 | MCP server | ✅ Done | `mcp_server.py` (stdio): the registry, the Copilot's read tools, and proposal-only write tools. |
+| 6 | MCP server | ✅ Done | `mcp_server.py` (stdio): the registry, the Copilot's read tools (incl. composite `lookup_patient`), and proposal-only write tools, with tool annotations and structured output. |
 | 7 | Tracing | ✅ Done | OpenTelemetry spans stored locally, with optional OTLP export; `/api/traces`, `/api/health`, Settings page. |
 | 8 | Interoperability | ✅ Done (generic) | FHIR R4 export/import (validated), HL7 v2 ADT^A04/A08, DICOM import, CSV patients/appointments. No connector for a named commercial PMS, because there's no vendor API access. |
-| 9 | Fine-tuning | ✅ Done (synthetic data) | LoRA r=16 on Qwen3-1.7B, 2,000 synthetic grounded examples, 30 min on the laptop GPU. Drafting evals against the base model: invented content 0% vs 19%, safety 0% vs 6%, citation failures 0% vs 75%, relevance misses 0/8 vs 1/8; also correct on held-out allergy/condition combinations. Now the default for SOAP notes and reports when the local build is present (otherwise the base model is used). It was trained on synthetic data, not real notes, and its plans are still partly templated. |
+| 9 | Fine-tuning | ✅ Done (synthetic data) | LoRA r=16 on Qwen3-1.7B, 2,000 synthetic grounded examples, 30 min on the laptop GPU. Drafting evals against the base model: invented content 0% vs 19%, safety 0% vs 6%, citation failures 0% vs 75%, relevance misses 0/8 vs 1/8; also correct on held-out allergy/condition combinations. Now the default for SOAP notes and reports when the local build is present (otherwise the base model is used). It was trained on synthetic data, not real notes, and its plans are still partly templated. **December:** a tool-calling adapter for the Copilot (18/18 with thinking off vs 9/18 for the base), clinician-edit capture, DPO, and an automated retraining loop with an eval gate (it rejected a DPO candidate); open-data experiments added no knowledge. See [ADAPTERS.md](ADAPTERS.md). |
 | 10 | Regulatory path | 📄 Planned | [VALIDATION_PROTOCOL.md](VALIDATION_PROTOCOL.md): study design, sample size, reader study, CDSCO/510(k) route. A study and clearance can't be produced in code. |
 | 11 | Hardening | ✅ Done, except Postgres | Roles (admin / clinician / front desk), field-level encryption of clinical text, clinic separation, untrusted-text filtering, `.env` with a persistent JWT secret. The Postgres port was deferred by decision; SQLite is kept. |
 
@@ -93,7 +93,18 @@ Still open:
 - Postgres.
 - A real PMS vendor connector.
 - Clinical validation of the vision model.
-- Training on real de-identified notes (the adapter learned from synthetic cases; its plans are still partly templated).
+- Training on real de-identified notes (the adapter learned from synthetic cases; its plans are still partly templated). Clinician edits are now captured, which is the route to it.
+- Sending reminders (WhatsApp/SMS) and the other product gaps in [MARKET_ANALYSIS.md](MARKET_ANALYSIS.md).
+
+## Status: December 2026
+
+| Area | Done | Evidence |
+|---|---|---|
+| Copilot tool layer | composite `lookup_patient`, bounded schemas, tool selection by intent, per-turn cache, MCP annotations | 11/13 → 13/13 (3 runs), 0% failed calls |
+| Task adapters | one base, one LoRA adapter per task, switched per request | Copilot adapter 18/18 (base 9/18); BFCL 89% vs 90.5% (no forgetting) |
+| Serving | llama.cpp CPU, 4-bit base (1.28 GB), schema-constrained JSON | SOAP 0/0/0%, 0/8 relevance misses, ~5 s per draft |
+| Learning from clinicians | drafts + prompts stored encrypted; edits recorded; DPO; gated retraining with rollback | gate rejected a DPO adapter that invented a diagnosis |
+| Open data | Hermes, Glaive, ToolACE (tool calling); MedMCQA, MTSamples, ACI-Bench (SOAP) | tool data helped; the SOAP open data added no knowledge and hurt ambient notes, so that adapter wasn't promoted |
 
 ## Suggested strategy
 
