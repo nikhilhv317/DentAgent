@@ -19,7 +19,7 @@ Clinician edits are captured to retrain the models, behind an eval gate.
 | Document | What it covers |
 |---|---|
 | [docs/TECHNICAL_REPORT.md](docs/TECHNICAL_REPORT.md) ([PDF](docs/TECHNICAL_REPORT.pdf)) | End-to-end report: product workflow and screens, architecture, every agent and model, data model, API, evals, results |
-| [docs/ADAPTERS.md](docs/ADAPTERS.md) | Tool calling, per-task LoRA adapters, DPO from clinician feedback, llama.cpp serving: method and results |
+| [docs/ADAPTERS.md](docs/ADAPTERS.md) ([PDF](docs/ADAPTERS.pdf)) | Tool calling, per-task LoRA adapters, DPO from clinician feedback, llama.cpp serving: method and results |
 | [evals/README.md](evals/README.md) | Evaluation suites, how each number is measured, history of results |
 | [docs/STRATEGY.md](docs/STRATEGY.md) | Assessment and roadmap, with status per item |
 | [docs/MARKET_ANALYSIS.md](docs/MARKET_ANALYSIS.md) | Market, competitors, regulation and gap analysis |
