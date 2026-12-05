@@ -1,11 +1,9 @@
 # DentAgent — End-to-End Technical Report
 
-**Project:** DentAgent, an agentic AI layer for a dental practice-management system (DPMS)
-**Repository:** `D:\Agents` (GitHub: nikhilhv317/DentAgent)
-**Date:** 22 November 2026, updated 5 December 2026 (task adapters, DPO, llama.cpp serving; product workflow merged in)
-**Status at writing:** 49/49 unit tests pass; offline checker suite 62/62 (precision 1.0, recall 1.0);
-drafting evals with the active SOAP adapter on llama.cpp (CPU): 0% invented content, 0% safety violations,
-0% citation failures, 0/8 relevance misses; Copilot with its tool-calling adapter: 18/18, thinking off, no GPU.
+**Project:** DentAgent, an agentic AI layer for a dental practice-management system (DPMS)  
+**Repository:** `D:\Agents` (GitHub: nikhilhv317/DentAgent)  
+**Date:** 22 November 2026, updated 5 December 2026 (task adapters, DPO, llama.cpp serving; product workflow merged in)  
+**Status at writing:** 49/49 unit tests pass; offline checker suite 62/62 (precision 1.0, recall 1.0); drafting evals with the active SOAP adapter on llama.cpp (CPU): 0% invented content, 0% safety violations, 0% citation failures, 0/8 relevance misses; Copilot with its tool-calling adapter: 18/18, thinking off, no GPU.
 
 ---
 
@@ -36,6 +34,7 @@ drafting evals with the active SOAP adapter on llama.cpp (CPU): 0% invented cont
 23. How to run
 24. Results summary
 25. Limitations and future work
+
 Appendix A. File map
 
 ---
@@ -101,28 +100,28 @@ Design rules:
 ## 3. System architecture
 
 ```
-┌──────────────────────────── Browser (static/index.html) ────────────────────────────┐
+┌──────────────────────────── Browser (static/index.html) ─────────────────────────────┐
 │  Dashboard · Patients · Appointments · Scan · Create Report · Visit Pipeline ·       │
-│  Copilot · Users/Settings · 🎙 Dictation (AudioWorklet → 16 kHz PCM over WebSocket)    │
-└───────────────┬────────────────────────────────────────────────┬────────────────────┘
+│  Copilot · Users/Settings · Dictation (AudioWorklet → 16 kHz PCM over WebSocket)     │
+└───────────────┬────────────────────────────────────────────────┬─────────────────────┘
                 │ HTTPS/JSON (JWT)                               │ WebSocket /ws/dictation
-┌───────────────▼────────────────────────────────────────────────▼────────────────────┐
-│ FastAPI  app.py   — auth (auth.py), roles, clinic scoping, 55 routes, scheduler        │
+┌───────────────▼────────────────────────────────────────────────▼─────────────────────┐
+│ FastAPI  app.py   — auth (auth.py), roles, clinic scoping, 55 routes, scheduler      │
 ├──────────────────────────────────────────────────────────────────────────────────────┤
-│ Agent registry  agents/__init__.py  → run(key, **params)  (traced)                    │
-│   scheduling · imaging · report · patient_intelligence · clinical_assistant ·         │
-│   voice_soap · visit_pipeline · copilot · retraining                                  │
+│ Agent registry  agents/__init__.py  → run(key, **params)  (traced)                   │
+│   scheduling · imaging · report · patient_intelligence · clinical_assistant ·        │
+│   voice_soap · visit_pipeline · copilot · retraining                                 │
 ├───────────────┬───────────────┬─────────────────┬─────────────────┬──────────────────┤
 │ Checks        │ Memory        │ Voice           │ Vision          │ ML               │
 │ grounding.py  │ memory.py     │ voice.py        │ vision/         │ noshow LR        │
 │ safety.py     │ nomic-embed   │ voice_stream.py │ pipeline.py     │ retrain.py       │
-│ untrusted.py  │               │ Whisper+Silero  │ EffNetV2 + YOLO │ ml/lora/, retrain│
+│ untrusted.py  │               │ Whisper+Silero  │ EffNetV2 + YOLO │ ml/lora, retrain │
 ├───────────────┴───────────────┴─────────────────┴─────────────────┴──────────────────┤
-│ llm.py — task routing · Ollama client · tracing                                       │
-│ serving.py — llama-server (Q4 base) + LoRA adapters per request · adapter registry    │
+│ llm.py — task routing · Ollama client · tracing                                      │
+│ serving.py — llama-server (Q4 base) + LoRA adapters per request · adapter registry   │
 ├──────────────────────────────────────────────────────────────────────────────────────┤
-│ SQLite dpms.db (Fernet-encrypted fields) · pipeline_checkpoints.db (LangGraph)        │
-│ trace_spans (OpenTelemetry) · memory_index (embeddings) · feedback_pairs (encrypted)  │
+│ SQLite dpms.db (Fernet-encrypted fields) · pipeline_checkpoints.db (LangGraph)       │
+│ trace_spans (OpenTelemetry) · memory_index (embeddings) · feedback_pairs (encrypted) │
 └──────────────────────────────────────────────────────────────────────────────────────┘
       ▲ interop/: FHIR R4B · HL7 v2 ADT · DICOM · CSV        ▲ mcp_server.py (stdio MCP)
 ```
