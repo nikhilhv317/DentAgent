@@ -2,7 +2,7 @@
 
 **Project:** DentAgent, an agentic AI layer for a dental practice-management system (DPMS)
 **Repository:** `D:\Agents` (GitHub: nikhilhv317/DentAgent)
-**Date:** 22 November 2026, updated 5 December 2026 (task adapters, DPO, llama.cpp serving)
+**Date:** 22 November 2026, updated 5 December 2026 (task adapters, DPO, llama.cpp serving; product workflow merged in)
 **Status at writing:** 49/49 unit tests pass; offline checker suite 62/62 (precision 1.0, recall 1.0);
 drafting evals with the active SOAP adapter on llama.cpp (CPU): 0% invented content, 0% safety violations,
 0% citation failures, 0/8 relevance misses; Copilot with its tool-calling adapter: 18/18, thinking off, no GPU.
@@ -30,9 +30,9 @@ drafting evals with the active SOAP adapter on llama.cpp (CPU): 0% invented cont
 17. Interoperability (FHIR, HL7, DICOM, CSV)
 18. MCP server
 19. Tracing and health
-20. API surface
+20. Data model and API surface
 21. Testing and CI
-22. End-to-end walkthrough: one patient visit
+22. End-to-end workflow: screens and one patient visit
 23. How to run
 24. Results summary
 25. Limitations and future work
@@ -47,6 +47,10 @@ visit reports, patient briefs, no-show prediction, voice dictation, and a tool-c
 assistant ("Copilot"). Everything runs **locally**: one quantized Qwen3-1.7B base on llama.cpp (CPU)
 with a small LoRA adapter per task (SOAP/report drafting, Copilot tool calling), plus Ollama for
 embeddings and the other agents. Patient data never leaves the clinic's machine.
+
+The report covers the system end to end: the product workflow and every screen (§22), the
+architecture and stack (§3–4), each agent and the models behind it (§7–14), the evaluations (§15),
+security (§16), the data model and API (§20), and results and limits (§24–25).
 
 Three ideas run through the whole design:
 
@@ -86,6 +90,11 @@ Design rules:
   `source: "demo"`. The app never hard-fails.
 - **One contract, one registry.** Every agent returns the same envelope and is registered in one
   place, so the UI, API, MCP server and evals all treat agents uniformly.
+- **Speed by design.** The parts a user waits on most are deterministic and instant (no-show scores,
+  risk chips, image verdicts come from small trained models, not the LLM). Language models are small,
+  loaded at startup, run with thinking off and constrained output; one llama.cpp process applies the
+  right adapter per request, so nothing is swapped in and out. Dictation is transcribed while the
+  clinician speaks, and images are screened in batches.
 
 ---
 
@@ -532,22 +541,79 @@ image ─► Stage 1 GATE  EfficientNetV2-S (timm, 224 px) → P(dental)
        ─► Action "Add findings to chart" → on approval → Visit Pipeline starts
 ```
 
-Batch (`analyze_batch`, images processed in chunks of 8), video (frames sampled), and DICOM
-(`interop/dicom.py` converts to an image, then runs `screen`) all go through the same path. Heavy
-libraries load lazily, so the app boots even without them.
+**Why two stages.** The gate stops the detector from producing nonsense "findings" on photos that
+aren't of teeth at all. Its threshold is deliberately low (0.08): a real dental image wrongly rejected
+is a case the detector never sees, which is worse than letting a borderline image through. The
+detector then runs at a high-sensitivity operating point (confidence 0.10), because this is screening:
+it should over-flag for a clinician to confirm, not under-flag. `abnormal` is an image-level flag
+("diseased, but none of the specific classes") drawn as a full-frame box; `hypodontia` (class 3) is
+shown as **Edentulism** in the UI.
+
+**Verdict logic (applied by the agent):**
+
+| Situation | Verdict |
+|---|---|
+| gate says non-dental | **Non-dental — rejected** (detector skipped) |
+| dental, no detections | **Healthy — no findings** |
+| only `abnormal` box(es) | **Abnormal — needs review** |
+| any lesion box (classes 0–6) | **Disease detected** |
+
+**Batching.** For several images the gate runs one batched forward pass over all of them, then the
+detector one batched pass over only those that cleared the gate (chunks of 8 to bound memory), so N
+images cost about two model calls, not 2N. Video (frames sampled) and DICOM (`interop/dicom.py`
+converts to an image first) go through the same path. Heavy libraries load lazily, so the app boots
+even without them.
 
 ---
 
 ## 13. Smart Scheduling: no-show model and retraining
 
 ### 13.1 Model
-- `ml/generate_data.py` creates synthetic appointment history. `ml/train.py` fits a
-  **LogisticRegression** pipeline (one-hot `appt_type`, scaled numerics, `class_weight="balanced"`).
-- Features (`agents/noshow_features.py`, **one definition shared by training and serving** to avoid
-  training/serving skew): `lead_days, appt_hour, dow, confirmed, prior_appts, prior_noshow_rate,
-  is_new, appt_type`. No demographics, by design.
-- Target AUC is about 0.73–0.75. That's deliberately realistic: a flagged patient is right roughly
-  half the time, so the only action is a soft **reminder**, never a cancellation.
+**Purpose:** estimate the probability that a booked patient attends, so the front desk knows where to
+spend reminder effort.
+
+**Why logistic regression.** Attendance is a yes/no outcome. Linear regression can predict impossible
+values (below 0 or above 1); logistic regression passes the linear combination through a sigmoid, so
+the output is a real probability. It is also interpretable: each feature has a coefficient, which is
+how the agent explains *why* a patient is high-risk.
+
+**Features** — behavioural only, never demographic, defined once in `agents/noshow_features.py` and
+shared by training and serving (no training/serving skew):
+
+| Feature | Meaning |
+|---|---|
+| `prior_appts` | number of past appointments |
+| `prior_noshow_rate` | historical no-show rate (0.25 base rate for new patients) |
+| `lead_days` | days between booking and the appointment (longer → riskier) |
+| `appt_hour`, `dow` | hour of day and day of week (early mornings and Mondays dip) |
+| `confirmed` | whether a reminder was acknowledged |
+| `is_new` | new vs returning patient |
+| `appt_type` | checkup, cleaning, filling, root canal, extraction, emergency, follow-up |
+
+Prior attendance dominates; emergencies and root canals attend well, routine cleanings are easy to
+skip. Demographics are excluded on purpose: a score that penalised patients for who they are would be
+unfair and a liability, and behaviour predicts better anyway.
+
+**Pipeline:** `ColumnTransformer` (one-hot `appt_type`, standard-scale the numerics) →
+`LogisticRegression(class_weight="balanced")` for the ~18–25% no-show imbalance.
+
+**Training discipline:**
+- **Time-based split:** train on the earliest 80%, test on the latest 20%, the only honest estimate of
+  tomorrow's performance.
+- **No leakage:** history is generated in date order, so `prior_noshow_rate` only counts appointments
+  *before* the one being scored.
+- **Honest metrics:** AUC, precision/recall on the no-show class and calibration (Brier score), never
+  plain accuracy ("everyone shows" scores ~80% and is useless).
+
+**Result:** AUC ≈ 0.73 at a ~25% no-show rate, deliberately realistic. Real no-show models sit about
+here; a score of 0.95 would mean the generated data was too easy and the model would fail on real
+data. At this AUC a "high-risk" flag is right roughly half the time, good for prioritising attention,
+which is why the only action on a prediction is a soft **reminder**, never a cancellation.
+
+**Data:** `ml/generate_data.py` synthesises ~300 patients and ~3,700 appointments with a hidden
+reliability trait plus noise, labelled by a true logistic function of the features; `ml/train.py` fits
+and saves `models/noshow.pkl`. The demo's "today" schedule uses the 12 roster patients with feature
+profiles chosen to span the green/yellow/red range.
 
 ### 13.2 Scheduling graph
 `load_schedule → featurize → predict → explain` (LangGraph, no LLM, so it's instant).
@@ -782,6 +848,9 @@ needs no tool, a write request for an unknown patient, and a bleeding-disorder c
 | Prompt injection | `untrusted.fence/defuse` + write tools hidden unless an action is requested + proposals-only writes + eval case |
 | WebSocket auth | token in the first message, not the URL |
 | Audit | every approval is logged and traced with the approver's name |
+| Screening, not diagnosis | the detector runs at a high-sensitivity threshold and notes are drafts with every claim cited; a clinician confirms everything |
+| Soft actions only | a wrong prediction leads to a reminder, never an auto-cancel or an auto-diagnosis |
+| Fair by design | no-show features are behavioural, never demographic |
 
 ---
 
@@ -830,7 +899,31 @@ cloud assistant would receive patient data, so use de-identified data or a local
 
 ---
 
-## 20. API surface (55 routes, `app.py`)
+## 20. Data model and API surface
+
+### 20.1 Data model (SQLite, `db.py`)
+
+| Table | What it holds |
+|---|---|
+| `patients` | the roster: MRN, name, age, sex, phone, allergies, conditions, clinic (phone/allergies/conditions encrypted); 12 seeded patients |
+| `visits` | past clinical visits per patient, the history the agents read (encrypted) |
+| `appointments` | schedule rows with the no-show features; today's rows have no outcome yet, history rows are 0/1 |
+| `decisions` | finalized scheduling decisions (approve/hold/reject) per appointment and date |
+| `patient_notes` | the persisted record: approved imaging findings, SOAP notes, briefs, Copilot notes (encrypted) |
+| `reports` | draft and finalized reports with imaging, clinical findings and the AI summary (encrypted) |
+| `agent_actions` | proposed actions waiting for approval (payload encrypted) |
+| `agent_log` | executed actions and agent activity, timestamped |
+| `staff` | accounts, password hashes, roles, clinic |
+| `feedback_pairs` | AI drafts with their prompts and the clinician's outcome, the training signal (encrypted) |
+| `memory_index` | embeddings of visits, notes and reports (text encrypted) |
+| `trace_spans` | OpenTelemetry spans: agent runs, model calls, tool calls, approvals |
+| `pipeline_runs` + `pipeline_checkpoints.db` | visit-pipeline status and LangGraph state |
+| `model_registry`, retrain history | no-show model versions and retraining outcomes |
+
+**One identity:** an appointment's `patient_id` is `patients.id`, so "open the chart" from a schedule
+row lands on a real patient with history.
+
+### 20.2 API surface (55 routes, `app.py`)
 
 | Area | Routes |
 |---|---|
@@ -868,7 +961,67 @@ no-show retrain, and the weekly LLM retrain when `LLM_RETRAIN_WEEKLY=1`).
 
 ---
 
-## 22. End-to-end walkthrough: one patient visit
+## 22. End-to-end workflow: screens and one patient visit
+
+### 22.1 The workflow at a glance
+
+```
+  LOGIN (role: admin / clinician / front desk)
+    │
+    ▼
+  DASHBOARD  (today's counts, agent activity)
+    │
+    ▼
+  APPOINTMENTS  ── Smart Scheduling
+    • the morning job scores every booking for no-show risk
+    • green / yellow / red chips + "expect ~N of M today"
+    • Approve / Hold / Reject per row → Submit; Finalized tab: decisions by date + Showed/No-show
+    │  (approved patients form the queue for the visit)
+    ▼
+  SCAN  ── Imaging & Diagnostic
+    • pick a patient from the approved queue (they become the "active patient")
+    • upload images or DICOM → batched gate + detector → verdict and conditions
+    • Approve findings → saved to the chart → the Visit Pipeline starts
+    │
+    ▼
+  CREATE REPORT / VISIT PIPELINE  ── Clinical Assistant, Voice-to-SOAP, Report
+    • 🎙 dictate or type findings → cited SOAP note with grounding/safety warnings
+    • ⏸ review: check citations, edit, approve (edits become training signal)
+    • report draft → ⏸ review → Finalize → filed, visit added to history
+    │
+    ▼
+  REPORTS  (finalized, printable)
+
+  COPILOT  (from any screen: questions answered with tools; actions come back as proposals)
+```
+
+**The active patient** is the spine of a visit: chosen once (from Appointments, Patients or the Scan
+queue) and carried through Scan → Report without re-selecting; a banner under the top bar always
+shows who it is. **The loop is connected:** a finding approved in Scan is written to the chart and
+appears, pre-filled, in the SOAP note and the report, so what the detector found flows into the
+writing without re-typing.
+
+### 22.2 Screen-by-screen
+
+| Screen | Who | What it does |
+|---|---|---|
+| Login | everyone | real accounts (JWT); the role decides which screens and buttons appear |
+| Dashboard | everyone | counts, agents live, recent agent activity |
+| Appointments | front desk | *Today*: scored schedule, decisions, Submit · *Finalized*: decisions by date, Showed/No-show capture |
+| Scan | clinician | approved queue, image/DICOM/video upload, verdicts, approve findings |
+| Create Report | clinician | 🎙 live dictation or typed findings → cited SOAP note → report → finalize |
+| Visit Pipeline | clinician | visits paused for review, with the draft, warnings, citations and the record |
+| Copilot | everyone | chat with visible tool calls; proposals shown with Approve buttons |
+| Reports | clinician | finalized reports, printable |
+| Patients | front desk, clinician | roster, open a chart, export as FHIR |
+| Users | admin | staff accounts and roles |
+| Settings | admin | system health and agent traces; data exchange (FHIR, HL7, CSV imports) |
+| `/book` | patients | public appointment request page |
+
+A green **Local model** tag means a model answered; **Demo (offline)** means no model was reachable and
+the templated fallback ran (the app never hard-fails).
+
+### 22.3 One patient visit, step by step
 
 1. **Booking.** The patient books on `/book`, or the front desk adds an appointment. The input text
    is defused before it can reach a prompt.

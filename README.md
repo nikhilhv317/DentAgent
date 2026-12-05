@@ -18,13 +18,13 @@ Clinician edits are captured to retrain the models, behind an eval gate.
 
 | Document | What it covers |
 |---|---|
-| [docs/TECHNICAL_REPORT.md](docs/TECHNICAL_REPORT.md) | End-to-end technical report: architecture, every agent, code, pipelines, results |
+| [docs/TECHNICAL_REPORT.md](docs/TECHNICAL_REPORT.md) | End-to-end report: product workflow and screens, architecture, every agent and model, data model, API, evals, results |
 | [docs/ADAPTERS.md](docs/ADAPTERS.md) | Tool calling, per-task LoRA adapters, DPO from clinician feedback, llama.cpp serving: method and results |
 | [evals/README.md](evals/README.md) | Evaluation suites, how each number is measured, history of results |
 | [docs/STRATEGY.md](docs/STRATEGY.md) | Assessment and roadmap, with status per item |
 | [docs/MARKET_ANALYSIS.md](docs/MARKET_ANALYSIS.md) | Market, competitors, regulation and gap analysis |
 | [docs/VALIDATION_PROTOCOL.md](docs/VALIDATION_PROTOCOL.md) | Clinical validation study design for the imaging model |
-| [WORKFLOW.md](WORKFLOW.md) | Product walkthrough: screens, workflows and the AI behind them |
+| [WORKFLOW.md](WORKFLOW.md) ([PDF](WORKFLOW.pdf)) | Shorter product walkthrough: screens, workflow and the AI behind them |
 
 ## Stack
 

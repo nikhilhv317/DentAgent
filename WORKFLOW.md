@@ -4,8 +4,9 @@
 An agentic dental practice management system. One web app, one Python backend, one database,
 nine AI agents — every model runs on the clinic's own machine (no GPU required), so patient data
 never leaves it. This document walks through the product: what each screen does, the AI behind it,
-and how the pieces connect. For the engineering detail and every measured number see
-[docs/TECHNICAL_REPORT.md](docs/TECHNICAL_REPORT.md); for the fine-tuned models,
+and how the pieces connect. The same workflow, screens and data model are also part of the
+end-to-end [technical report](docs/TECHNICAL_REPORT.md) (§12–13, §20, §22), together with the
+engineering detail and every measured number; the fine-tuned models are in
 [docs/ADAPTERS.md](docs/ADAPTERS.md).
 
 ---
